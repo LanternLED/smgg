@@ -2,7 +2,8 @@
 
 명령어:
 - `손목걸고 주방`: 시그니처 의뢰(숫자야구), 보유 재료/요리 확인 + 접두사 없는 요리 세션 진입
-- `손목걸고 요리상점`: 조리도구 해금, 주방 업그레이드, 재료 조달 게시판(유저 거래 / 2시간 NPC 정규 조달 / 1초=1칩 단축)
+- `손목걸고 요리상점`: 도구 해금, Lv.100/Lv.10 주방 업그레이드, 경매장 저렴한순 매칭 구매 + NPC 120%(2시간 대기 / 7,200칩 긴급도매)
+(모든 공개 메시지는 10분 뒤 자동 회수)
 """
 
 import asyncio
@@ -17,11 +18,13 @@ from discord.ext import commands
 from cooking_engine import evaluate_cooking, parse_cooking_input
 import farm_db
 from farm_data import (
+    AUTO_DELETE_SECONDS,
     COOKING_TOOLS,
     CROP_ORDER,
     CROPS,
     KITCHEN_UPGRADES,
     NPC_BUY_MARKUP,
+    NPC_WAIT_SECONDS,
     SIGNATURE_RECIPES,
     format_duration,
 )
@@ -83,7 +86,7 @@ def _build_kitchen_embed(
             for i in crops_inv
             if i["item_id"] in CROPS
         )
-        or "보유 재료 없음 (농사 또는 요리상점 조달 이용)"
+        or "보유 재료 없음 (농사 또는 요리상점 구매 이용)"
     )
     embed.add_field(name="🧺 보유 재료", value=crops_txt[:1000], inline=False)
 
@@ -99,7 +102,7 @@ def _build_kitchen_embed(
     if note:
         embed.add_field(name="📢 안내", value=note, inline=False)
 
-    embed.set_footer(text="요리 모드에서는 접두사 없이 입력! 예: 감자 솥 당근 솥 밀가루 팬")
+    embed.set_footer(text="요리 모드에서는 접두사 없이 입력! 예: 감자 솥 당근 솥 밀가루 팬 (10분 뒤 자동 삭제)")
     return embed
 
 
@@ -130,7 +133,8 @@ class KitchenMainView(discord.ui.View):
             "🔥 **요리 모드 시작!** 이제 `손목걸고` 없이 바로 단어만 입력하세요.\n"
             "• 예시 1: `감자 솥 당근 솥 밀가루 팬` (재료별 도구 지정)\n"
             "• 예시 2: `감자 당근 양배추 솥` (한 도구로 일괄 조리)\n"
-            "• 종료하려면 `탈출` 또는 `종료` 입력 (3분 무응답 시 자동 종료)"
+            "• 종료하려면 `탈출` 또는 `종료` 입력 (3분 무응답 시 자동 종료)",
+            delete_after=AUTO_DELETE_SECONDS,
         )
         if isinstance(interaction.channel, discord.abc.Messageable):
             self.cog.bot.loop.create_task(
@@ -244,16 +248,50 @@ class KitchenMainView(discord.ui.View):
         await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
 
-# ── 요리상점 (도구 해금, 주방 업글, 재료 조달 & NPC 칩 단축) ──────────
+# ── 요리상점 (도구 해금, 주방 업글, 경매장 구매 & NPC 120% 조달) ───────
+def _load_kshop_sync(user_id: int) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, int], list[str]]:
+    now = time.time()
+    with farm_db.get_farm_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        profile, _, logs = farm_db.settle_user_farm(conn, str(user_id), now_ts=now)
+        orders = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM market_orders WHERE buyer_id = ? AND status = 'open' ORDER BY order_id",
+                (str(user_id),),
+            ).fetchall()
+        ]
+        # 경매장 최저가 조회 (본인 매물 제외)
+        min_prices: dict[str, int] = {}
+        rows = conn.execute(
+            """
+            SELECT crop_id, MIN(unit_price) AS min_p
+            FROM auction_listings
+            WHERE status = 'open' AND expires_at > ? AND seller_id != ?
+            GROUP BY crop_id
+            """,
+            (now, str(user_id)),
+        ).fetchall()
+        for r in rows:
+            min_prices[str(r["crop_id"])] = int(r["min_p"])
+        conn.commit()
+        return profile, orders, min_prices, logs
+
+
 def _build_kitchen_shop_embed(
     user_name: str,
     profile: dict[str, Any],
     open_orders: list[dict[str, Any]],
+    min_prices: dict[str, int],
     note: str = "",
 ) -> discord.Embed:
     now = time.time()
-    embed = discord.Embed(title=f"🏪 {user_name}님의 요리상점 & 조달 게시판", color=discord.Color.gold())
-    embed.description = f"🪙 **보유 골드:** `{profile['gold']:,}G`"
+    embed = discord.Embed(title=f"🏪 {user_name}님의 요리상점 & 재료 구매", color=discord.Color.gold())
+    embed.description = (
+        f"🪙 **보유 골드:** `{profile['gold']:,}G`\n"
+        f"🏛️ 경매장에 유저 매물이 있으면 저렴한 순으로 바로 구매하며, "
+        f"없으면 **NPC 120%(2시간 대기 / 7,200칩 긴급도매)**를 이용할 수 있습니다."
+    )
 
     tool_lines = []
     for tid, tdef in COOKING_TOOLS.items():
@@ -265,9 +303,17 @@ def _build_kitchen_shop_embed(
     upg_lines = []
     for uid_key, udef in KITCHEN_UPGRADES.items():
         lv = int(profile["upgrades"].get(uid_key, 0))
-        nxt = f"{udef.costs[lv]:,}G" if lv < udef.max_level else "MAX"
+        nxt = f"{udef.cost_for_next(lv):,}G" if lv < udef.max_level else "MAX"
         upg_lines.append(f"• **{udef.name}** `Lv.{lv}/{udef.max_level}` ({nxt})\n  └ {udef.summary}")
     embed.add_field(name="📈 주방 업그레이드", value="\n".join(upg_lines), inline=True)
+
+    if min_prices:
+        m_str = " · ".join(
+            f"{CROPS[c].emoji}{CROPS[c].name} `{p}G~`"
+            for c, p in min_prices.items()
+            if c in CROPS
+        )
+        embed.add_field(name="🏛️ 경매장 최저가 매물", value=m_str[:1000], inline=False)
 
     if open_orders:
         order_lines = []
@@ -279,16 +325,11 @@ def _build_kitchen_shop_embed(
                 f"• #{o['order_id']} {CROPS[cid].emoji}{CROPS[cid].name} ×{o['qty']} "
                 f"(NPC 배송까지 {format_duration(rem)} · 즉시 `{skip_chips:,}칩`)"
             )
-        embed.add_field(name="🚚 진행 중 재료 조달", value="\n".join(order_lines), inline=False)
-    else:
-        embed.add_field(
-            name="🚚 진행 중 재료 조달",
-            value="진행 중인 조달 요청이 없습니다. 아래에서 재료를 요청하면 유저 또는 2시간 뒤 NPC가 납품합니다.",
-            inline=False,
-        )
+        embed.add_field(name="🚚 대기 중인 NPC 주문", value="\n".join(order_lines), inline=False)
 
     if note:
         embed.add_field(name="📢 안내", value=note, inline=False)
+    embed.set_footer(text="긴급도매: 2시간 분량 칩(7,200칩) + 기본가 120% (10분 뒤 자동 삭제)")
     return embed
 
 
@@ -313,7 +354,7 @@ class KitchenShopBuySelect(discord.ui.Select):
                     discord.SelectOption(
                         label=f"{udef.name} Lv.{lv + 1}",
                         value=f"upg:{uid_key}",
-                        description=f"{udef.costs[lv]:,}G · {udef.summary[:65]}",
+                        description=f"{udef.cost_for_next(lv):,}G · {udef.summary[:65]}",
                     )
                 )
         if not options:
@@ -329,10 +370,10 @@ class KitchenShopBuySelect(discord.ui.Select):
             await interaction.response.send_message("이미 모두 구매했습니다.", ephemeral=True)
             return
 
-        def _buy() -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+        def _buy() -> str:
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                profile, _, _ = farm_db.settle_user_farm(conn, str(self.user_id))
+                profile = farm_db.ensure_profile(conn, str(self.user_id))
                 gold = int(profile["gold"])
                 kind, key = val.split(":", 1)
                 if kind == "tool":
@@ -355,93 +396,156 @@ class KitchenShopBuySelect(discord.ui.Select):
                     lv = int(upgrades.get(key, 0))
                     if lv >= udef.max_level:
                         msg = "이미 최대 레벨입니다."
-                    elif gold < udef.costs[lv]:
-                        msg = f"골드가 부족합니다. (필요: {udef.costs[lv]:,}G)"
                     else:
-                        upgrades[key] = lv + 1
-                        conn.execute(
-                            "UPDATE farm_profile SET gold = gold - ?, upgrades_json = ? WHERE user_id = ?",
-                            (udef.costs[lv], json.dumps(upgrades), str(self.user_id)),
-                        )
-                        msg = f"✅ **{udef.name} Lv.{lv + 1}** 구매 완료! (-{udef.costs[lv]:,}G)"
-                profile = farm_db.ensure_profile(conn, str(self.user_id))
-                orders = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM market_orders WHERE buyer_id = ? AND status = 'open' ORDER BY order_id",
-                        (str(self.user_id),),
-                    ).fetchall()
-                ]
+                        cost = udef.cost_for_next(lv)
+                        if gold < cost:
+                            msg = f"골드가 부족합니다. (필요: {cost:,}G)"
+                        else:
+                            upgrades[key] = lv + 1
+                            conn.execute(
+                                "UPDATE farm_profile SET gold = gold - ?, upgrades_json = ? WHERE user_id = ?",
+                                (cost, json.dumps(upgrades), str(self.user_id)),
+                            )
+                            msg = f"✅ **{udef.name} Lv.{lv + 1}** 구매 완료! (-{cost:,}G)"
                 conn.commit()
-                return msg, profile, orders
+                return msg
 
-        msg, profile, orders = await asyncio.to_thread(_buy)
-        embed = _build_kitchen_shop_embed(interaction.user.display_name, profile, orders, msg)
-        await interaction.response.edit_message(embed=embed, view=KitchenShopView(self.user_id, profile))
+        msg = await asyncio.to_thread(_buy)
+        profile, orders, min_p, _ = await asyncio.to_thread(_load_kshop_sync, self.user_id)
+        embed = _build_kitchen_shop_embed(interaction.user.display_name, profile, orders, min_p, msg)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=KitchenShopView(self.user_id, profile, min_p),
+        )
 
 
-class OrderCropSelect(discord.ui.Select):
-    def __init__(self, user_id: int) -> None:
+class BuyIngredientSelect(discord.ui.Select):
+    def __init__(self, user_id: int, min_prices: dict[str, int], mode: str) -> None:
         self.user_id = user_id
+        self.mode = mode  # "auto" (경매장 우선→2h NPC) | "urgent" (7,200칩+120% 즉시)
+        label_prefix = "⚡긴급도매" if mode == "urgent" else "📦구매"
         options = []
         for cid in CROP_ORDER[:25]:
             crop = CROPS[cid]
-            unit_p = max(1, int(round(crop.base_price * NPC_BUY_MARKUP)))
+            npc_unit = max(1, int(round(crop.base_price * NPC_BUY_MARKUP)))
+            if mode == "urgent":
+                desc = f"3개 {npc_unit * 3:,}G + 7,200칩 (즉시 입고)"
+            elif cid in min_prices:
+                desc = f"경매장 최저 {min_prices[cid]}G~ (없으면 NPC {npc_unit}G·2h)"
+            else:
+                desc = f"유저 매물 없음 → NPC 3개 {npc_unit * 3:,}G (2시간 대기)"
             options.append(
                 discord.SelectOption(
-                    label=f"{crop.name} ×3 조달 요청",
+                    label=f"{label_prefix}: {crop.name} ×3",
                     value=cid,
                     emoji=crop.emoji,
-                    description=f"총 {unit_p * 3:,}G (유저 납품 없을 시 2시간 뒤 NPC 배송)",
+                    description=desc[:100],
                 )
             )
-        super().__init__(placeholder="📦 재료 조달 요청 (3개 묶음)", options=options, row=1)
+        super().__init__(
+            placeholder="재료 3개 구매 (경매장 저렴한순 → 없으면 NPC 120%)",
+            options=options,
+            row=1,
+        )
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.user_id:
-            await interaction.response.send_message("본인만 요청할 수 있습니다.", ephemeral=True)
+            await interaction.response.send_message("본인만 구매할 수 있습니다.", ephemeral=True)
             return
         cid = self.values[0]
 
-        def _order() -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
-            with farm_db.get_farm_conn() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                farm_db.settle_user_farm(conn, str(self.user_id))
-                _, msg = farm_db.create_market_order(conn, str(self.user_id), cid, 3)
-                profile = farm_db.ensure_profile(conn, str(self.user_id))
-                orders = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM market_orders WHERE buyer_id = ? AND status = 'open' ORDER BY order_id",
-                        (str(self.user_id),),
-                    ).fetchall()
-                ]
-                conn.commit()
-                return msg, profile, orders
+        if self.mode == "urgent":
+            urgent_chips = calc_chip_speedup_cost(NPC_WAIT_SECONDS)  # 7,200칩
+            _, ok = await utils.update_user(self.user_id, lambda st: _deduct_chips_strict(st, urgent_chips))
+            if not ok:
+                await interaction.response.send_message(
+                    f"긴급도매에는 2시간 분량 칩(`{urgent_chips:,}칩`)이 필요합니다.",
+                    ephemeral=True,
+                )
+                return
 
-        msg, profile, orders = await asyncio.to_thread(_order)
-        embed = _build_kitchen_shop_embed(interaction.user.display_name, profile, orders, msg)
-        await interaction.response.edit_message(embed=embed, view=KitchenShopView(self.user_id, profile))
+            def _urgent() -> tuple[bool, str]:
+                with farm_db.get_farm_conn() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    ok_g, msg = farm_db.create_market_order(conn, str(self.user_id), cid, 3, instant=True)
+                    conn.commit()
+                    return ok_g, msg
+
+            ok_g, msg = await asyncio.to_thread(_urgent)
+            if not ok_g:
+                # 골드 부족으로 실패 시 차감한 칩 환불
+                await utils.update_user(
+                    self.user_id,
+                    lambda st: st.__setitem__("chips", int(st.get("chips", 0)) + urgent_chips),
+                )
+            else:
+                msg += f" (-{urgent_chips:,}칩)"
+        else:
+            def _buy_or_order() -> str:
+                with farm_db.get_farm_conn() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    bought, _, m1 = farm_db.buy_crop_from_auction(conn, str(self.user_id), cid, 3)
+                    rem = 3 - bought
+                    msgs = [m1] if bought > 0 else []
+                    if rem > 0:
+                        _, m2 = farm_db.create_market_order(conn, str(self.user_id), cid, rem, instant=False)
+                        msgs.append(m2)
+                    conn.commit()
+                    return "\n".join(msgs)
+
+            msg = await asyncio.to_thread(_buy_or_order)
+
+        profile, orders, min_p, _ = await asyncio.to_thread(_load_kshop_sync, self.user_id)
+        embed = _build_kitchen_shop_embed(interaction.user.display_name, profile, orders, min_p, msg)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=KitchenShopView(self.user_id, profile, min_p, self.mode),
+        )
 
 
 class KitchenShopView(discord.ui.View):
-    def __init__(self, user_id: int, profile: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        user_id: int,
+        profile: dict[str, Any],
+        min_prices: dict[str, int],
+        buy_mode: str = "auto",
+    ) -> None:
         super().__init__(timeout=180)
         self.user_id = user_id
+        self.min_prices = min_prices
+        self.buy_mode = buy_mode
         self.add_item(KitchenShopBuySelect(user_id, profile))
-        self.add_item(OrderCropSelect(user_id))
+        self.add_item(BuyIngredientSelect(user_id, min_prices, buy_mode))
 
     async def on_timeout(self) -> None:
         for item in self.children:
             if isinstance(item, (discord.ui.Button, discord.ui.Select)):
                 item.disabled = True
 
+    @discord.ui.button(label="🔄 일반구매 / ⚡긴급도매 전환", style=discord.ButtonStyle.primary, row=2)
+    async def toggle_mode_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("본인만 조작할 수 있습니다.", ephemeral=True)
+            return
+        nxt_mode = "urgent" if self.buy_mode == "auto" else "auto"
+        profile, orders, min_p, _ = await asyncio.to_thread(_load_kshop_sync, self.user_id)
+        note = (
+            "⚡ **긴급도매 모드** (2시간 칩 7,200칩 + 기본가 120%)"
+            if nxt_mode == "urgent"
+            else "📦 **일반 구매 모드** (경매장 우선 → 없으면 NPC 2시간)"
+        )
+        embed = _build_kitchen_shop_embed(interaction.user.display_name, profile, orders, min_p, note)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=KitchenShopView(self.user_id, profile, min_p, nxt_mode),
+        )
+
     @discord.ui.button(label="⚡ NPC 대기 20분 단축 (1,200칩)", style=discord.ButtonStyle.danger, row=2)
     async def skip_20m_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인만 사용할 수 있습니다.", ephemeral=True)
             return
-
         now = time.time()
 
         def _get_oldest() -> dict[str, Any] | None:
@@ -454,7 +558,7 @@ class KitchenShopView(discord.ui.View):
 
         order = await asyncio.to_thread(_get_oldest)
         if order is None:
-            await interaction.response.send_message("단축할 진행 중 조달 요청이 없습니다.", ephemeral=True)
+            await interaction.response.send_message("단축할 대기 중인 NPC 주문이 없습니다.", ephemeral=True)
             return
 
         rem = max(0.0, float(order["npc_ready_at"]) - now)
@@ -465,30 +569,27 @@ class KitchenShopView(discord.ui.View):
             await interaction.response.send_message(f"칩이 부족합니다! (`{cost:,}칩` 필요)", ephemeral=True)
             return
 
-        def _apply_skip() -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+        def _apply_skip() -> str:
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     "UPDATE market_orders SET npc_ready_at = npc_ready_at - ? WHERE order_id = ?",
                     (reduce_sec, int(order["order_id"])),
                 )
-                profile, _, logs = farm_db.settle_user_farm(conn, str(self.user_id))
-                orders = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM market_orders WHERE buyer_id = ? AND status = 'open' ORDER BY order_id",
-                        (str(self.user_id),),
-                    ).fetchall()
-                ]
+                _, _, logs = farm_db.settle_user_farm(conn, str(self.user_id))
                 conn.commit()
                 msg = f"⚡ #{order['order_id']} 대기 {format_duration(reduce_sec)} 단축! (-{cost:,}칩)"
                 if logs:
                     msg += "\n" + "\n".join(logs)
-                return msg, profile, orders
+                return msg
 
-        msg, profile, orders = await asyncio.to_thread(_apply_skip)
-        embed = _build_kitchen_shop_embed(interaction.user.display_name, profile, orders, msg)
-        await interaction.response.edit_message(embed=embed, view=KitchenShopView(self.user_id, profile))
+        msg = await asyncio.to_thread(_apply_skip)
+        profile, orders, min_p, _ = await asyncio.to_thread(_load_kshop_sync, self.user_id)
+        embed = _build_kitchen_shop_embed(interaction.user.display_name, profile, orders, min_p, msg)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=KitchenShopView(self.user_id, profile, min_p, self.buy_mode),
+        )
 
 
 class KitchenCog(commands.Cog):
@@ -514,36 +615,28 @@ class KitchenCog(commands.Cog):
                 return profile, crops_inv, dishes_inv, (dict(comm_row) if comm_row else None), logs
 
         profile, crops_inv, dishes_inv, comm, logs = await asyncio.to_thread(_load)
-        note = "\n".join(logs) if logs else ""
-        embed = _build_kitchen_embed(ctx.author.display_name, profile, crops_inv, dishes_inv, comm, note)
-        await ctx.send(embed=embed, view=KitchenMainView(self, ctx.author.id, ctx.channel.id))
+        embed = _build_kitchen_embed(ctx.author.display_name, profile, crops_inv, dishes_inv, comm, "\n".join(logs))
+        await ctx.send(
+            embed=embed,
+            view=KitchenMainView(self, ctx.author.id, ctx.channel.id),
+            delete_after=AUTO_DELETE_SECONDS,
+        )
 
     @commands.command(name="요리상점")
     async def kitchen_shop_cmd(self, ctx: commands.Context) -> None:
-        def _load() -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
-            with farm_db.get_farm_conn() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                profile, _, logs = farm_db.settle_user_farm(conn, str(ctx.author.id))
-                orders = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM market_orders WHERE buyer_id = ? AND status = 'open' ORDER BY order_id",
-                        (str(ctx.author.id),),
-                    ).fetchall()
-                ]
-                conn.commit()
-                return profile, orders, logs
-
-        profile, orders, logs = await asyncio.to_thread(_load)
-        embed = _build_kitchen_shop_embed(ctx.author.display_name, profile, orders, "\n".join(logs))
-        await ctx.send(embed=embed, view=KitchenShopView(ctx.author.id, profile))
+        profile, orders, min_p, logs = await asyncio.to_thread(_load_kshop_sync, ctx.author.id)
+        embed = _build_kitchen_shop_embed(ctx.author.display_name, profile, orders, min_p, "\n".join(logs))
+        await ctx.send(
+            embed=embed,
+            view=KitchenShopView(ctx.author.id, profile, min_p),
+            delete_after=AUTO_DELETE_SECONDS,
+        )
 
     async def run_cooking_session(
         self,
         channel: discord.abc.Messageable | None,
         user: discord.User | discord.Member,
     ) -> None:
-        """접두사 없이 단어만 입력해 요리할 수 있는 대화형 세션."""
         if channel is None:
             return
         uid = str(user.id)
@@ -568,33 +661,42 @@ class KitchenCog(commands.Cog):
                     p.cancel()
 
                 if esc_task in done:
-                    await channel.send(f"👋 {user.display_name}님의 요리 모드를 종료했습니다.")
+                    await channel.send(
+                        f"👋 {user.display_name}님의 요리 모드를 종료했습니다.",
+                        delete_after=AUTO_DELETE_SECONDS,
+                    )
                     break
 
                 try:
                     msg = msg_task.result()
                 except asyncio.TimeoutError:
-                    await channel.send(f"⏰ 3분간 입력이 없어 {user.display_name}님의 요리 모드를 종료했습니다.")
+                    await channel.send(
+                        f"⏰ 3분간 입력이 없어 {user.display_name}님의 요리 모드를 종료했습니다.",
+                        delete_after=AUTO_DELETE_SECONDS,
+                    )
                     break
 
                 content = msg.content.strip()
                 if content in {"탈출", "종료", "끝", "나가기"}:
-                    await channel.send(f"👋 {user.display_name}님의 요리 모드를 종료했습니다.")
+                    await channel.send(
+                        f"👋 {user.display_name}님의 요리 모드를 종료했습니다.",
+                        delete_after=AUTO_DELETE_SECONDS,
+                    )
                     break
                 if content.startswith("손목걸고 "):
-                    # 다른 명령어 입력 시 무시 (탈출 명령어 포함)
                     continue
 
                 steps = parse_cooking_input(content)
                 if steps is None:
                     await channel.send(
                         "❓ 재료와 조리도구를 인식하지 못했습니다. "
-                        "(예: `감자 솥 당근 솥 밀가루 팬` 또는 `감자 당근 양배추 솥` · 종료: `탈출`)"
+                        "(예: `감자 솥 당근 솥 밀가루 팬` 또는 `감자 당근 양배추 솥` · 종료: `탈출`)",
+                        delete_after=AUTO_DELETE_SECONDS,
                     )
                     continue
 
                 reply = await asyncio.to_thread(self._execute_cook_sync, uid, steps)
-                await channel.send(reply)
+                await channel.send(reply, delete_after=AUTO_DELETE_SECONDS)
         finally:
             text_sessions.finish(uid, group=COOKING_SESSION_GROUP, event=escape_event)
 
@@ -604,13 +706,11 @@ class KitchenCog(commands.Cog):
             profile, _, _ = farm_db.settle_user_farm(conn, uid)
             unlocked_tools = set(profile["tools"])
 
-            # 1. 도구 해금 여부 확인
             missing_tools = {COOKING_TOOLS[tid].name for _, tid in steps if tid not in unlocked_tools}
             if missing_tools:
                 conn.commit()
                 return f"🔒 해금되지 않은 도구입니다: {', '.join(sorted(missing_tools))} (`손목걸고 요리상점`에서 해금)"
 
-            # 2. 재료 보유량 확인
             needed = Counter(cid for cid, _ in steps)
             inv_map = {
                 str(i["item_id"]): int(i["qty"])
@@ -625,13 +725,11 @@ class KitchenCog(commands.Cog):
                 conn.commit()
                 return f"🧺 재료가 부족합니다: {', '.join(lacking)}"
 
-            # 3. 재료 차감 + 품질 수집
             qualities: dict[str, int] = {}
             for cid, cnt in needed.items():
-                q = farm_db.consume_inventory_item(conn, uid, "crop", cid, cnt)
-                qualities[cid] = q if q is not None else 25
+                res = farm_db.consume_inventory_item(conn, uid, "crop", cid, cnt)
+                qualities[cid] = res[0] if res is not None else 25
 
-            # 4. 현재 의뢰 확인 및 3단 요리 판정
             comm_row = conn.execute(
                 "SELECT * FROM kitchen_commissions WHERE user_id = ?",
                 (uid,),
@@ -651,7 +749,6 @@ class KitchenCog(commands.Cog):
                 wholesale_rep_lv=rep_lv,
             )
 
-            # 5. 결과물 저장 또는 시그니처 의뢰 완료 정산
             lines: list[str] = []
             step_preview = " → ".join(
                 f"{CROPS[cid].emoji}{CROPS[cid].name}({COOKING_TOOLS[tid].name})"

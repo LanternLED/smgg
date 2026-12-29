@@ -1,4 +1,4 @@
-"""농사·요리·납품 콘텐츠의 정적 데이터 로더.
+"""농사·요리·경매장 콘텐츠의 정적 데이터 로더 및 업그레이드 공식.
 
 작물과 레시피는 `data/crops.json`, `data/recipes.json`에서 자동으로 불러오므로,
 추후 작물·요리를 추가할 때 파이썬 코드를 건드리지 않고 JSON만 편집하면 된다.
@@ -11,28 +11,27 @@ from pathlib import Path
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
 # ── 경제 및 시간 상수 ─────────────────────────────────────────────
-CHIPS_PER_SECOND = 1          # 1초 = 1칩 (20분 = 1,200칩, 1시간 = 3,600칩)
-CHIP_TO_GOLD_RATE = 10        # 일방향 환전: 10칩 → 1골드(🪙)
-NPC_WAIT_SECONDS = 7200       # 유저 거래 없을 시 NPC 정규 대응 대기시간 (2시간)
-NPC_BUY_MARKUP = 1.25         # NPC 재료 조달 수수료 (기본가 × 1.25)
+AUTO_DELETE_SECONDS = 600     # 메시지 자동 회수 (10분)
+CHIPS_PER_SECOND = 1          # 1초 = 1칩 (20분 = 1,200칩, 2시간 = 7,200칩)
+AUCTION_DURATION_SECONDS = 86400  # 경매장 출품 유지 시간 (24시간)
+NPC_WAIT_SECONDS = 7200       # 요리사 재료 NPC 정규 조달 대기시간 (2시간)
+NPC_BUY_MARKUP = 1.20         # NPC 작물 구매가: 기본가의 120%
 
 STARTING_PLOTS = 2
-MAX_PLOTS = 8
-LAND_COSTS: dict[int, int] = {
-    3: 300,
-    4: 700,
-    5: 1500,
-    6: 3000,
-    7: 6000,
-    8: 12000,
-}
+MAX_PLOTS = 100
 
 BREED_REROLL_BASE_COST = 40   # 품종 옵션작 1회 기본 비용 (골드)
-BREED_LOCK_EXTRA_COST = 60    # 옵션 1개 잠금 시 추가 비용 (골드)
-FERTILIZER_CROP_COST = 3      # 저품질/잉여 작물 3개 → 만능 비료 1개
+BREED_LOCK_EXTRA_COST = 60    # 옵션 잠금 1개당 추가 비용 (골드)
+FERTILIZER_CROP_COST = 3      # 잉여/시든 작물 3개 → 만능 비료 1개
 FERTILIZER_YIELD_BONUS = 0.25  # 비료 적용 시 수확량 +25%
 FALLOW_MAX_HOURS = 12.0       # 휴작 보너스 최대 충전 시간 (12시간)
 FALLOW_MAX_BONUS = 0.40       # 수동 휴작 최대 보너스 (+40%, 자동은 50%인 +20%)
+
+
+def land_expand_cost(current_plots: int) -> int:
+    """밭 1칸 확장 비용: (현재 보유 칸 + 1)² × 100G."""
+    nxt = current_plots + 1
+    return (nxt * nxt) * 100
 
 
 @dataclass(frozen=True)
@@ -72,75 +71,114 @@ WEATHERS: dict[str, WeatherDef] = {
 class UpgradeDef:
     id: str
     name: str
-    tree: str                 # "manual" | "auto" | "kitchen"
+    tree: str                 # "manual" | "auto" | "market" | "kitchen"
     max_level: int
-    costs: tuple[int, ...]
+    base_cost: int
+    growth_rate: float        # 지수 비용 계수: round(base_cost * growth_rate ** current_lv)
     summary: str
+
+    def cost_for_next(self, current_level: int) -> int:
+        if current_level >= self.max_level:
+            return 0
+        return max(10, int(round(self.base_cost * (self.growth_rate ** current_level))))
 
 
 FARM_UPGRADES: dict[str, UpgradeDef] = {
+    # ── 수동 효율 트리 ──
     "short_mastery": UpgradeDef(
         id="short_mastery",
         name="단기 작물 숙련",
         tree="manual",
-        max_level=5,
-        costs=(150, 350, 750, 1500, 3000),
-        summary="단기(1~45분) 작물 성장 -6%/Lv · 수확량 +10%/Lv",
+        max_level=100,
+        base_cost=40,
+        growth_rate=1.12,
+        summary="단기(1~45분) 수확량 +4%/Lv · 성장 최대 -50%",
     ),
     "breed_floor": UpgradeDef(
         id="breed_floor",
         name="옵션작 저점 보강",
         tree="manual",
-        max_level=5,
-        costs=(200, 500, 1100, 2200, 4500),
-        summary="품종 개량 최소 수치 +10/Lv · Lv.2부터 1옵션 잠금 해금",
+        max_level=18,
+        base_cost=60,
+        growth_rate=1.35,
+        summary="품종 개량 최소 수치 +5/Lv (최대 95) · Lv.2 잠금 해금",
     ),
     "weather_expert": UpgradeDef(
         id="weather_expert",
         name="기상 대책 숙련",
         tree="manual",
-        max_level=5,
-        costs=(180, 420, 900, 1800, 3600),
-        summary="수동 날씨 대책 보너스 +5%/Lv · 소모 비용 할인",
+        max_level=100,
+        base_cost=45,
+        growth_rate=1.12,
+        summary="수동 날씨 대책 보너스 +2.5%/Lv · 소모 비용 할인",
     ),
+    # ── 자동화 트리 ──
     "auto_harvester": UpgradeDef(
         id="auto_harvester",
         name="자동 수확·재파종",
         tree="auto",
-        max_level=5,
-        costs=(250, 600, 1300, 2600, 5200),
-        summary="수확 후 방치 시 자동 재파종 (대기 8h→6h→4h→2h→0.5h)",
+        max_level=20,
+        base_cost=70,
+        growth_rate=1.32,
+        summary="방치 시 자동 재파종 (대기 8시간 → Lv.20 1분)",
     ),
     "greenhouse": UpgradeDef(
         id="greenhouse",
         name="비닐하우스",
         tree="auto",
-        max_level=3,
-        costs=(400, 1200, 3200),
-        summary="날씨 페널티·버프 모두 무시 · 성장 최대 -20% (유지비 5~10G)",
+        max_level=10,
+        base_cost=120,
+        growth_rate=1.55,
+        summary="날씨 무효화 · 전 작물 성장 -4%/Lv (최대 -40%)",
     ),
     "auto_delivery": UpgradeDef(
         id="auto_delivery",
         name="자동 납품 계약",
         tree="auto",
-        max_level=5,
-        costs=(220, 550, 1200, 2400, 4800),
-        summary="자동 수확 작물 즉시 매도 (보장가 80→100% + 장기 보너스)",
+        max_level=100,
+        base_cost=50,
+        growth_rate=1.12,
+        summary="자동 수확 작물 즉시 매도 (보장가 75% + 2%/Lv)",
+    ),
+    # ── 경매장/유통 ──
+    "bundle_size": UpgradeDef(
+        id="bundle_size",
+        name="경매 묶음 확장",
+        tree="market",
+        max_level=20,
+        base_cost=55,
+        growth_rate=1.30,
+        summary="경매장 1회 출품 묶음 크기 +3개/Lv (기본 3개 → 최대 63개)",
     ),
 }
 
-AUTO_HARVEST_DELAY_SECONDS: tuple[int, ...] = (
-    0,       # Lv.0: 비활성
-    28800,   # Lv.1: 8시간
-    21600,   # Lv.2: 6시간
-    14400,   # Lv.3: 4시간
-    7200,    # Lv.4: 2시간
-    1800,    # Lv.5: 30분
-)
 
-GREENHOUSE_SPEED_REDUCTION: tuple[float, ...] = (0.0, 0.0, 0.10, 0.20)
-GREENHOUSE_UPKEEP: tuple[int, ...] = (0, 5, 8, 10)
-AUTO_DELIVERY_FLOOR: tuple[float, ...] = (0.0, 0.80, 0.85, 0.90, 0.95, 1.00)
+def auto_harvest_delay_seconds(level: int) -> int:
+    """자동 수확·재파종 Lv.1~20 대기시간 (8시간 → 1분)."""
+    lv = max(0, min(20, int(level)))
+    if lv == 0:
+        return 0
+    # 지수 감쇠로 Lv.1=28800초(8h) → Lv.20=60초(1m)
+    ratio = (60.0 / 28800.0) ** ((lv - 1) / 19.0)
+    return max(60, int(round(28800.0 * ratio)))
+
+
+def greenhouse_speed_reduction(level: int) -> float:
+    lv = max(0, min(10, int(level)))
+    return min(0.40, lv * 0.04)
+
+
+def greenhouse_upkeep(level: int) -> int:
+    lv = max(0, min(10, int(level)))
+    if lv == 0:
+        return 0
+    return 4 + lv * 2
+
+
+def auction_bundle_capacity(level: int) -> int:
+    """경매장 1묶음당 최대 출품 개수 (기본 3개 + 3/Lv)."""
+    lv = max(0, min(20, int(level)))
+    return 3 + lv * 3
 
 
 @dataclass(frozen=True)
@@ -167,17 +205,19 @@ KITCHEN_UPGRADES: dict[str, UpgradeDef] = {
         id="hint_master",
         name="미각 감별사",
         tree="kitchen",
-        max_level=3,
-        costs=(350, 900, 2200),
-        summary="시그니처 의뢰 오답 시 재료/도구 추가 단서 제공",
+        max_level=10,
+        base_cost=100,
+        growth_rate=1.45,
+        summary="시그니처 의뢰 오답 시 재료/도구 정밀 단서 강화",
     ),
     "wholesale_rep": UpgradeDef(
         id="wholesale_rep",
         name="상단 납품 평판",
         tree="kitchen",
-        max_level=5,
-        costs=(250, 600, 1400, 2800, 5500),
-        summary="요리 도매·의뢰 판매가 +6%/Lv",
+        max_level=100,
+        base_cost=50,
+        growth_rate=1.12,
+        summary="요리 도매·의뢰 판매가 +2%/Lv (최대 +200%)",
     ),
 }
 

@@ -1,4 +1,4 @@
-"""농사·요리·거래 전용 SQLite 저장소 (`farm.db`).
+"""농사·요리·24시간 경매장 전용 SQLite 저장소 (`farm.db`).
 
 기존 `scores.db`와 물리적으로 분리해 라이브 봇 DB 안전성을 보장하며,
 WAL 모드와 BEGIN IMMEDIATE 트랜잭션으로 동시 접근을 안전하게 처리한다.
@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 from farm_data import (
+    AUCTION_DURATION_SECONDS,
     CROPS,
     DEFAULT_UNLOCKED_TOOLS,
     NPC_BUY_MARKUP,
@@ -20,6 +21,7 @@ from farm_data import (
     STARTING_PLOTS,
 )
 from farm_engine import (
+    calc_auction_unsold_rate,
     calc_effective_grow_seconds,
     calc_fallow_bonus,
     get_daily_weather,
@@ -82,9 +84,23 @@ def init_farm_db(db_path: str | None = None) -> None:
                 item_id TEXT NOT NULL,
                 qty INTEGER NOT NULL DEFAULT 0,
                 avg_quality INTEGER NOT NULL DEFAULT 25,
+                avg_hardy INTEGER NOT NULL DEFAULT 20,
                 unit_value INTEGER NOT NULL DEFAULT 0,
                 display_name TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (user_id, item_type, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS auction_listings (
+                listing_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                seller_id TEXT NOT NULL,
+                crop_id TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                unit_price INTEGER NOT NULL,
+                avg_quality INTEGER NOT NULL DEFAULT 25,
+                avg_hardy INTEGER NOT NULL DEFAULT 20,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open'
             );
 
             CREATE TABLE IF NOT EXISTS market_orders (
@@ -107,6 +123,10 @@ def init_farm_db(db_path: str | None = None) -> None:
             );
             """
         )
+        # 기존 farm.db 호환 마이그레이션: farm_inventory에 avg_hardy 컬럼이 없으면 추가
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(farm_inventory)").fetchall()]
+        if "avg_hardy" not in cols:
+            conn.execute("ALTER TABLE farm_inventory ADD COLUMN avg_hardy INTEGER NOT NULL DEFAULT 20")
         conn.commit()
 
 
@@ -124,10 +144,7 @@ def ensure_profile(conn: sqlite3.Connection, user_id: str, now_ts: float | None 
         )
         for idx in range(1, STARTING_PLOTS + 1):
             conn.execute(
-                """
-                INSERT OR IGNORE INTO farm_plots (user_id, slot_idx, fallow_since)
-                VALUES (?, ?, ?)
-                """,
+                "INSERT OR IGNORE INTO farm_plots (user_id, slot_idx, fallow_since) VALUES (?, ?, ?)",
                 (uid, idx, now),
             )
         row = conn.execute("SELECT * FROM farm_profile WHERE user_id = ?", (uid,)).fetchone()
@@ -190,6 +207,7 @@ def add_inventory_item(
     qty: int,
     *,
     quality: int = 25,
+    hardy: int = 20,
     unit_value: int = 0,
     display_name: str = "",
 ) -> None:
@@ -198,7 +216,7 @@ def add_inventory_item(
     uid = str(user_id)
     row = conn.execute(
         """
-        SELECT qty, avg_quality, unit_value, display_name
+        SELECT qty, avg_quality, avg_hardy, unit_value, display_name
         FROM farm_inventory
         WHERE user_id = ? AND item_type = ? AND item_id = ?
         """,
@@ -208,24 +226,25 @@ def add_inventory_item(
         conn.execute(
             """
             INSERT INTO farm_inventory
-                (user_id, item_type, item_id, qty, avg_quality, unit_value, display_name)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (user_id, item_type, item_id, qty, avg_quality, avg_hardy, unit_value, display_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (uid, item_type, item_id, qty, quality, unit_value, display_name),
+            (uid, item_type, item_id, qty, quality, hardy, unit_value, display_name),
         )
     else:
         old_qty = int(row["qty"])
         new_qty = old_qty + qty
         new_q = int(round((old_qty * int(row["avg_quality"]) + qty * quality) / new_qty))
+        new_h = int(round((old_qty * int(row["avg_hardy"]) + qty * hardy) / new_qty))
         new_val = unit_value if unit_value > 0 else int(row["unit_value"])
         new_name = display_name or str(row["display_name"])
         conn.execute(
             """
             UPDATE farm_inventory
-            SET qty = ?, avg_quality = ?, unit_value = ?, display_name = ?
+            SET qty = ?, avg_quality = ?, avg_hardy = ?, unit_value = ?, display_name = ?
             WHERE user_id = ? AND item_type = ? AND item_id = ?
             """,
-            (new_qty, new_q, new_val, new_name, uid, item_type, item_id),
+            (new_qty, new_q, new_h, new_val, new_name, uid, item_type, item_id),
         )
 
 
@@ -235,11 +254,11 @@ def consume_inventory_item(
     item_type: str,
     item_id: str,
     qty: int,
-) -> int | None:
-    """수량만큼 차감하고 해당 아이템의 평균 품질을 반환한다. 부족하면 None."""
+) -> tuple[int, int] | None:
+    """수량만큼 차감하고 (avg_quality, avg_hardy)를 반환한다. 부족하면 None."""
     uid = str(user_id)
     row = conn.execute(
-        "SELECT qty, avg_quality FROM farm_inventory WHERE user_id = ? AND item_type = ? AND item_id = ?",
+        "SELECT qty, avg_quality, avg_hardy FROM farm_inventory WHERE user_id = ? AND item_type = ? AND item_id = ?",
         (uid, item_type, item_id),
     ).fetchone()
     if row is None or int(row["qty"]) < qty:
@@ -255,7 +274,7 @@ def consume_inventory_item(
             "UPDATE farm_inventory SET qty = ? WHERE user_id = ? AND item_type = ? AND item_id = ?",
             (rem, uid, item_type, item_id),
         )
-    return int(row["avg_quality"])
+    return int(row["avg_quality"]), int(row["avg_hardy"])
 
 
 def get_inventory(conn: sqlite3.Connection, user_id: str, item_type: str | None = None) -> list[dict[str, Any]]:
@@ -272,6 +291,29 @@ def get_inventory(conn: sqlite3.Connection, user_id: str, item_type: str | None 
     return [dict(r) for r in rows]
 
 
+def settle_expired_auctions(conn: sqlite3.Connection, seller_id: str, now_ts: float) -> list[str]:
+    """24시간이 지나 유찰된 경매장 출품 묶음을 강인함 보호율(50~100%)로 정산한다."""
+    logs: list[str] = []
+    rows = conn.execute(
+        "SELECT * FROM auction_listings WHERE seller_id = ? AND status = 'open' AND expires_at <= ?",
+        (str(seller_id), now_ts),
+    ).fetchall()
+    for row in rows:
+        cid = str(row["crop_id"])
+        qty = int(row["qty"])
+        hardy = int(row["avg_hardy"])
+        rate = calc_auction_unsold_rate(hardy)
+        payout = max(1, int(round(CROPS[cid].base_price * qty * rate)))
+        conn.execute("UPDATE auction_listings SET status = 'expired_npc' WHERE listing_id = ?", (row["listing_id"],))
+        conn.execute("UPDATE farm_profile SET gold = gold + ? WHERE user_id = ?", (payout, str(seller_id)))
+        pct = int(round(rate * 100))
+        logs.append(
+            f"🏛️ 경매 #{row['listing_id']} {CROPS[cid].emoji}{CROPS[cid].name}×{qty} "
+            f"유찰 정산 (+{payout:,}G · 강인함 보호 {pct}%)"
+        )
+    return logs
+
+
 def settle_user_farm(
     conn: sqlite3.Connection,
     user_id: str,
@@ -279,7 +321,7 @@ def settle_user_farm(
     now_ts: float | None = None,
     today: date | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
-    """유저의 모든 밭과 만료된 NPC 조달 주문을 지연 정산하고 최신 상태를 반환한다."""
+    """유저의 모든 밭, 만료된 경매 출품, 만료된 NPC 조달 주문을 지연 정산한다."""
     uid = str(user_id)
     now = now_ts if now_ts is not None else time.time()
     day = today or date.today()
@@ -288,6 +330,7 @@ def settle_user_farm(
     profile = ensure_profile(conn, uid, now)
     upgrades: dict[str, int] = profile["upgrades"]
     gold = int(profile["gold"])
+    fert = int(profile["fertilizer"])
     streak = int(profile["auto_delivery_streak"])
     logs: list[str] = []
 
@@ -295,8 +338,6 @@ def settle_user_farm(
         "SELECT * FROM farm_plots WHERE user_id = ? ORDER BY slot_idx",
         (uid,),
     ).fetchall()
-
-    # 부족한 슬롯 자동 보정
     existing_slots = {int(r["slot_idx"]) for r in rows}
     for idx in range(1, int(profile["plots_unlocked"]) + 1):
         if idx not in existing_slots:
@@ -310,6 +351,8 @@ def settle_user_farm(
     ).fetchall()
 
     auto_occurred = False
+    auto_count_total = 0
+    auto_gold_total = 0
     for r in rows:
         if r["crop_id"] is None or r["ready_at"] is None:
             continue
@@ -327,8 +370,11 @@ def settle_user_farm(
         )
         if summary.cycles_completed > 0:
             auto_occurred = True
+            auto_count_total += summary.cycles_completed
+            auto_gold_total += summary.gold_delta
             gold += summary.gold_delta
-            for cid, (qty, avg_q) in summary.crops_harvested.items():
+            fert += summary.fertilizer_gained
+            for cid, (qty, avg_q, avg_h) in summary.crops_harvested.items():
                 add_inventory_item(
                     conn,
                     uid,
@@ -336,6 +382,7 @@ def settle_user_farm(
                     cid,
                     qty,
                     quality=avg_q,
+                    hardy=avg_h,
                     unit_value=CROPS[cid].base_price,
                     display_name=CROPS[cid].name,
                 )
@@ -356,23 +403,26 @@ def settle_user_farm(
                     int(r["slot_idx"]),
                 ),
             )
-            crop_name = CROPS[str(r["crop_id"])].name
-            sign = "+" if summary.gold_delta >= 0 else ""
-            logs.append(
-                f"🤖 {r['slot_idx']}번 밭 {crop_name} 자동 {summary.cycles_completed}회 정산 ({sign}{summary.gold_delta}G)"
-            )
 
     if auto_occurred:
+        sign = "+" if auto_gold_total >= 0 else ""
+        logs.append(f"🤖 자동 농사 총 {auto_count_total}회 정산 ({sign}{auto_gold_total:,}G)")
         today_str = day.isoformat()
         if profile.get("last_auto_delivery_date") != today_str and upgrades.get("auto_delivery", 0) > 0:
             streak += 1
             conn.execute(
-                "UPDATE farm_profile SET gold = ?, auto_delivery_streak = ?, "
+                "UPDATE farm_profile SET gold = ?, fertilizer = ?, auto_delivery_streak = ?, "
                 "last_auto_delivery_date = ? WHERE user_id = ?",
-                (gold, streak, today_str, uid),
+                (gold, fert, streak, today_str, uid),
             )
         else:
-            conn.execute("UPDATE farm_profile SET gold = ? WHERE user_id = ?", (gold, uid))
+            conn.execute(
+                "UPDATE farm_profile SET gold = ?, fertilizer = ? WHERE user_id = ?",
+                (gold, fert, uid),
+            )
+
+    # 만료된 경매장 출품 정산
+    logs.extend(settle_expired_auctions(conn, uid, now))
 
     # 만료된 NPC 조달 주문 자동 완료 처리
     expired_orders = conn.execute(
@@ -390,6 +440,7 @@ def settle_user_farm(
             cid,
             qty,
             quality=25,
+            hardy=20,
             unit_value=CROPS[cid].base_price,
             display_name=CROPS[cid].name,
         )
@@ -406,48 +457,159 @@ def settle_user_farm(
     return updated_profile, updated_plots, logs
 
 
-def plant_crop_in_slot(
+def plant_crops_batch(
     conn: sqlite3.Connection,
     user_id: str,
-    slot_idx: int,
     crop_id: str,
+    count: int,
     *,
     now_ts: float | None = None,
-) -> tuple[bool, str]:
+) -> tuple[int, str]:
+    """빈 밭에 최대 count칸까지 선택한 작물을 일괄/절반/1칸 심는다."""
     uid = str(user_id)
     now = now_ts if now_ts is not None else time.time()
     profile = ensure_profile(conn, uid, now)
     crop = CROPS[crop_id]
+    empty_plots = conn.execute(
+        "SELECT * FROM farm_plots WHERE user_id = ? AND crop_id IS NULL ORDER BY slot_idx",
+        (uid,),
+    ).fetchall()
+    if not empty_plots:
+        return 0, "비어 있는 밭이 없습니다."
 
-    plot = conn.execute(
-        "SELECT * FROM farm_plots WHERE user_id = ? AND slot_idx = ?",
-        (uid, slot_idx),
-    ).fetchone()
-    if plot is None:
-        return False, "존재하지 않는 밭 슬롯입니다."
-    if plot["crop_id"] is not None:
-        return False, f"{slot_idx}번 밭에는 이미 작물이 자라고 있습니다."
-    if int(profile["gold"]) < crop.seed_cost:
-        return False, f"골드가 부족합니다. (씨앗 비용: {crop.seed_cost}G, 보유: {profile['gold']}G)"
+    gold = int(profile["gold"])
+    affordable = gold // crop.seed_cost if crop.seed_cost > 0 else len(empty_plots)
+    target_n = min(max(1, count), len(empty_plots), affordable)
+    if target_n <= 0:
+        return 0, f"골드가 부족합니다. (씨앗 1개: {crop.seed_cost}G, 보유: {gold:,}G)"
 
-    fallow_sec = (now - float(plot["fallow_since"])) if plot["fallow_since"] is not None else 0.0
-    fallow_bonus = calc_fallow_bonus(fallow_sec, is_manual=True)
     grow_sec = calc_effective_grow_seconds(crop_id, profile["upgrades"])
+    total_cost = target_n * crop.seed_cost
+    max_fallow = 0.0
 
-    conn.execute(
-        "UPDATE farm_profile SET gold = gold - ? WHERE user_id = ?",
-        (crop.seed_cost, uid),
-    )
+    for p in empty_plots[:target_n]:
+        fallow_sec = (now - float(p["fallow_since"])) if p["fallow_since"] is not None else 0.0
+        f_bonus = calc_fallow_bonus(fallow_sec, is_manual=True)
+        max_fallow = max(max_fallow, f_bonus)
+        conn.execute(
+            """
+            UPDATE farm_plots
+            SET crop_id = ?, planted_at = ?, ready_at = ?, fallow_since = NULL, fallow_bonus = ?, fertilized = 0
+            WHERE user_id = ? AND slot_idx = ?
+            """,
+            (crop_id, now, now + grow_sec, f_bonus, uid, int(p["slot_idx"])),
+        )
+
+    conn.execute("UPDATE farm_profile SET gold = gold - ? WHERE user_id = ?", (total_cost, uid))
+    fallow_txt = f" (최대 휴작 +{int(round(max_fallow * 100))}%)" if max_fallow >= 0.01 else ""
+    return target_n, f"🌱 {crop.emoji} **{crop.name}** `{target_n}칸` 심기 완료! (-{total_cost:,}G){fallow_txt}"
+
+
+def create_auction_listing(
+    conn: sqlite3.Connection,
+    seller_id: str,
+    crop_id: str,
+    qty: int,
+    unit_price: int,
+    *,
+    now_ts: float | None = None,
+) -> tuple[bool, str]:
+    """농작물 묶음을 24시간 경매장에 출품한다."""
+    uid = str(seller_id)
+    now = now_ts if now_ts is not None else time.time()
+    if qty <= 0 or unit_price <= 0:
+        return False, "수량과 단가는 1 이상이어야 합니다."
+    consumed = consume_inventory_item(conn, uid, "crop", crop_id, qty)
+    if consumed is None:
+        return False, f"{CROPS[crop_id].name} 보유 수량이 부족합니다."
+    avg_q, avg_h = consumed
     conn.execute(
         """
-        UPDATE farm_plots
-        SET crop_id = ?, planted_at = ?, ready_at = ?, fallow_since = NULL, fallow_bonus = ?, fertilized = 0
-        WHERE user_id = ? AND slot_idx = ?
+        INSERT INTO auction_listings
+            (seller_id, crop_id, qty, unit_price, avg_quality, avg_hardy, created_at, expires_at, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')
         """,
-        (crop_id, now, now + grow_sec, fallow_bonus, uid, slot_idx),
+        (uid, crop_id, qty, unit_price, avg_q, avg_h, now, now + AUCTION_DURATION_SECONDS),
     )
-    bonus_txt = f" (휴작 보너스 +{int(round(fallow_bonus * 100))}%!)" if fallow_bonus >= 0.01 else ""
-    return True, f"{slot_idx}번 밭에 {crop.emoji} **{crop.name}** 심기 완료! (-{crop.seed_cost}G){bonus_txt}"
+    return (
+        True,
+        f"🏛️ {CROPS[crop_id].emoji} **{CROPS[crop_id].name} ×{qty}** 경매장 24시간 출품! "
+        f"(개당 `{unit_price:,}G` · 총 `{unit_price * qty:,}G`)",
+    )
+
+
+def buy_crop_from_auction(
+    conn: sqlite3.Connection,
+    buyer_id: str,
+    crop_id: str,
+    qty: int,
+    *,
+    now_ts: float | None = None,
+) -> tuple[int, int, str]:
+    """경매장에서 저렴한 유저 매물부터 최대 qty개 구매한다. 반환: (구매 수량, 지불 골드, 메시지)."""
+    uid = str(buyer_id)
+    now = now_ts if now_ts is not None else time.time()
+    profile = ensure_profile(conn, uid, now)
+    gold = int(profile["gold"])
+
+    listings = conn.execute(
+        """
+        SELECT * FROM auction_listings
+        WHERE crop_id = ? AND status = 'open' AND expires_at > ? AND seller_id != ?
+        ORDER BY unit_price ASC, listing_id ASC
+        """,
+        (crop_id, now, uid),
+    ).fetchall()
+
+    bought = 0
+    spent = 0
+    rem = qty
+    for row in listings:
+        if rem <= 0:
+            break
+        uprice = int(row["unit_price"])
+        avail = int(row["qty"])
+        max_afford = gold // uprice if uprice > 0 else avail
+        take = min(rem, avail, max_afford)
+        if take <= 0:
+            break
+
+        cost = take * uprice
+        gold -= cost
+        spent += cost
+        bought += take
+        rem -= take
+
+        if take >= avail:
+            conn.execute(
+                "UPDATE auction_listings SET qty = 0, status = 'sold' WHERE listing_id = ?",
+                (row["listing_id"],),
+            )
+        else:
+            conn.execute("UPDATE auction_listings SET qty = qty - ? WHERE listing_id = ?", (take, row["listing_id"]))
+
+        ensure_profile(conn, str(row["seller_id"]), now)
+        conn.execute("UPDATE farm_profile SET gold = gold + ? WHERE user_id = ?", (cost, str(row["seller_id"])))
+        add_inventory_item(
+            conn,
+            uid,
+            "crop",
+            crop_id,
+            take,
+            quality=int(row["avg_quality"]),
+            hardy=int(row["avg_hardy"]),
+            unit_value=CROPS[crop_id].base_price,
+            display_name=CROPS[crop_id].name,
+        )
+
+    if bought > 0:
+        conn.execute("UPDATE farm_profile SET gold = ? WHERE user_id = ?", (gold, uid))
+        return (
+            bought,
+            spent,
+            f"🏛️ 경매장에서 {CROPS[crop_id].emoji} **{CROPS[crop_id].name} ×{bought}** 구매 완료! (-{spent:,}G)",
+        )
+    return 0, 0, "경매장에 구매 가능한 유저 매물이 없거나 골드가 부족합니다."
 
 
 def create_market_order(
@@ -456,8 +618,10 @@ def create_market_order(
     crop_id: str,
     qty: int,
     *,
+    instant: bool = False,
     now_ts: float | None = None,
 ) -> tuple[bool, str]:
+    """요리사 NPC 120% 작물 조달 (기본 2시간 대기 / instant=True 시 즉시 긴급도매)."""
     uid = str(buyer_id)
     now = now_ts if now_ts is not None else time.time()
     profile = ensure_profile(conn, uid, now)
@@ -469,6 +633,23 @@ def create_market_order(
         return False, f"골드가 부족합니다. (필요: {total_cost:,}G, 보유: {profile['gold']:,}G)"
 
     conn.execute("UPDATE farm_profile SET gold = gold - ? WHERE user_id = ?", (total_cost, uid))
+    if instant:
+        add_inventory_item(
+            conn,
+            uid,
+            "crop",
+            crop_id,
+            qty,
+            quality=25,
+            hardy=20,
+            unit_value=crop.base_price,
+            display_name=crop.name,
+        )
+        return (
+            True,
+            f"⚡ 긴급도매 완료! {crop.emoji} **{crop.name} ×{qty}** 즉시 입고 (-{total_cost:,}G · 기본가 120%)",
+        )
+
     conn.execute(
         """
         INSERT INTO market_orders (buyer_id, crop_id, qty, unit_price, created_at, npc_ready_at, status)
@@ -478,8 +659,8 @@ def create_market_order(
     )
     return (
         True,
-        f"📦 {crop.emoji} **{crop.name} ×{qty}** 조달 요청 등록 (-{total_cost:,}G)\n"
-        f"유저 납품이 없으면 **2시간 후 NPC 상단**이 배송합니다. (칩으로 즉시 단축 가능)",
+        f"📦 NPC 상단 {crop.emoji} **{crop.name} ×{qty}** 주문 완료 (-{total_cost:,}G · 기본가 120%)\n"
+        f"2시간 뒤 배송됩니다. (칩으로 대기 단축 가능)",
     )
 
 
@@ -490,7 +671,6 @@ def assign_new_commission(
     *,
     rng: random.Random | None = None,
 ) -> str:
-    """해금된 도구로 만들 수 있는 시그니처 레시피 중 하나를 의뢰로 배정한다."""
     uid = str(user_id)
     tool_set = set(unlocked_tools)
     candidates = [
