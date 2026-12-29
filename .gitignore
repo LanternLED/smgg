@@ -18,3 +18,8 @@ venv/
 __pycache__/
 .pytest_cache/
 .mypy_cache/
+
+# 농사/요리 전용 DB
+farm.db
+farm.db-wal
+farm.db-shm

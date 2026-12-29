@@ -1,0 +1,215 @@
+{
+  "signature": [
+    {
+      "id": "golden_croquette",
+      "name": "황금 감자 크로켓",
+      "steps": [["potato", "cauldron"], ["carrot", "cauldron"], ["wheat", "pan"]],
+      "multiplier": 3.4,
+      "hint": "삶아 으깬 채소에 옷을 입혀 노릇하게 지진 간식"
+    },
+    {
+      "id": "rustic_veggie_pot",
+      "name": "농부의 야채 솥밥",
+      "steps": [["potato", "cauldron"], ["carrot", "cauldron"], ["cabbage", "cauldron"]],
+      "multiplier": 3.1,
+      "hint": "세 가지 밭작물을 한 솥에 푹 쪄낸 구수한 한 끼"
+    },
+    {
+      "id": "spicy_tomato_stew",
+      "name": "화끈한 토마토 스튜",
+      "steps": [["tomato", "pot"], ["potato", "pot"], ["chili", "pot"]],
+      "multiplier": 3.3,
+      "hint": "진한 붉은 국물에 매운 끝맛을 더한 스튜"
+    },
+    {
+      "id": "herb_potato_gratin",
+      "name": "허브 감자 그라탱",
+      "steps": [["potato", "cauldron"], ["herb", "pan"], ["wheat", "oven"]],
+      "multiplier": 3.6,
+      "hint": "삶은 감자와 향긋한 풀을 올려 오븐에 구운 별미"
+    },
+    {
+      "id": "apple_pie",
+      "name": "왕실 애플파이",
+      "steps": [["apple", "pot"], ["wheat", "oven"]],
+      "multiplier": 3.5,
+      "hint": "졸인 달콤한 과일을 반죽에 싸서 구워낸 디저트"
+    },
+    {
+      "id": "strawberry_tart",
+      "name": "딸기 크림 타르트",
+      "steps": [["wheat", "oven"], ["strawberry", "board"], ["herb", "board"]],
+      "multiplier": 3.6,
+      "hint": "구운 타르트지 위에 신선한 붉은 과일과 향을 올린 디저트"
+    },
+    {
+      "id": "spicy_cabbage_stir",
+      "name": "불향 양배추 볶음",
+      "steps": [["cabbage", "pan"], ["carrot", "pan"], ["chili", "pan"]],
+      "multiplier": 3.2,
+      "hint": "센 불에 아삭하고 맵싸하게 볶아낸 채소 요리"
+    },
+    {
+      "id": "tomato_herb_pasta",
+      "name": "토마토 허브 파스타",
+      "steps": [["wheat", "pot"], ["tomato", "pan"], ["herb", "pan"]],
+      "multiplier": 3.5,
+      "hint": "면은 삶고 상큼한 소스는 팬에 볶아 버무린 요리"
+    },
+    {
+      "id": "carrot_cake",
+      "name": "달콤 당근 케이크",
+      "steps": [["carrot", "board"], ["wheat", "oven"], ["apple", "oven"]],
+      "multiplier": 3.6,
+      "hint": "잘게 썬 뿌리채소와 과일을 반죽과 함께 구운 케이크"
+    },
+    {
+      "id": "garden_salad_bowl",
+      "name": "정원사의 신선 샐러드",
+      "steps": [["cabbage", "board"], ["tomato", "board"], ["herb", "board"]],
+      "multiplier": 3.1,
+      "hint": "불을 쓰지 않고 갓 딴 채소와 향초를 썰어낸 한 접시"
+    },
+    {
+      "id": "spicy_potato_jeon",
+      "name": "매콤 바삭 감자전",
+      "steps": [["potato", "board"], ["chili", "pan"], ["wheat", "pan"]],
+      "multiplier": 3.3,
+      "hint": "곱게 갈아낸 감자에 매운맛을 더해 지져낸 전"
+    },
+    {
+      "id": "berry_herb_tea",
+      "name": "베리 허브 블렌드 티",
+      "steps": [["herb", "pot"], ["strawberry", "pot"]],
+      "multiplier": 3.0,
+      "hint": "향긋한 잎과 새콤한 과일을 은은하게 우려낸 차"
+    },
+    {
+      "id": "apple_cabbage_slaw",
+      "name": "아삭 사과 코울슬로",
+      "steps": [["cabbage", "board"], ["apple", "board"], ["carrot", "board"]],
+      "multiplier": 3.2,
+      "hint": "과일과 채소를 가늘게 채 썰어 버무린 상큼한 곁들임"
+    },
+    {
+      "id": "chili_oil_bread",
+      "name": "마왕성 불빵",
+      "steps": [["wheat", "oven"], ["chili", "pan"], ["herb", "pan"]],
+      "multiplier": 3.5,
+      "hint": "갓 구운 빵에 매운 기름과 허브를 끼얹은 화끈한 별미"
+    },
+    {
+      "id": "harvest_pot_au_feu",
+      "name": "수확제 포토푀",
+      "steps": [["cabbage", "pot"], ["carrot", "pot"], ["potato", "pot"], ["herb", "pot"]],
+      "multiplier": 3.8,
+      "hint": "네 가지 재료를 냄비에 차례로 넣고 뭉근히 끓인 축제 요리"
+    }
+  ],
+  "standard": [
+    {
+      "id": "std_veggie_stew",
+      "name": "시골 야채 스튜",
+      "required_tool": "pot",
+      "min_ingredients": 2,
+      "required_tags": ["veg"],
+      "multiplier": 1.9
+    },
+    {
+      "id": "std_veggie_steam",
+      "name": "모둠 채소 찜",
+      "required_tool": "cauldron",
+      "min_ingredients": 2,
+      "required_tags": ["veg"],
+      "multiplier": 1.85
+    },
+    {
+      "id": "std_spicy_stir",
+      "name": "매콤 채소 볶음",
+      "required_tool": "pan",
+      "min_ingredients": 2,
+      "required_tags": ["veg", "spicy"],
+      "multiplier": 2.0
+    },
+    {
+      "id": "std_veggie_stir",
+      "name": "간편 야채 볶음",
+      "required_tool": "pan",
+      "min_ingredients": 2,
+      "required_tags": ["veg"],
+      "multiplier": 1.8
+    },
+    {
+      "id": "std_fruit_pie",
+      "name": "과일 파이",
+      "required_tool": "oven",
+      "min_ingredients": 2,
+      "required_tags": ["grain", "fruit"],
+      "multiplier": 2.1
+    },
+    {
+      "id": "std_baked_bread",
+      "name": "화덕 빵",
+      "required_tool": "oven",
+      "min_ingredients": 1,
+      "required_tags": ["grain"],
+      "multiplier": 1.7
+    },
+    {
+      "id": "std_fresh_salad",
+      "name": "신선 샐러드",
+      "required_tool": "board",
+      "min_ingredients": 2,
+      "required_tags": ["veg"],
+      "multiplier": 1.8
+    },
+    {
+      "id": "std_fruit_salad",
+      "name": "과일 샐러드",
+      "required_tool": "board",
+      "min_ingredients": 2,
+      "required_tags": ["fruit"],
+      "multiplier": 1.85
+    },
+    {
+      "id": "std_sandwich",
+      "name": "농장 샌드위치",
+      "required_tool": "board",
+      "min_ingredients": 2,
+      "required_tags": ["grain", "veg"],
+      "multiplier": 2.0
+    },
+    {
+      "id": "std_herb_tea",
+      "name": "허브 차",
+      "required_tool": "pot",
+      "min_ingredients": 1,
+      "required_tags": ["herb"],
+      "multiplier": 1.7
+    },
+    {
+      "id": "std_fruit_jam",
+      "name": "수제 과일 잼",
+      "required_tool": "pot",
+      "min_ingredients": 2,
+      "required_tags": ["fruit"],
+      "multiplier": 1.9
+    },
+    {
+      "id": "std_boiled_potato",
+      "name": "포슬포슬 삶은 감자",
+      "required_tool": "cauldron",
+      "min_ingredients": 1,
+      "required_tags": ["carb"],
+      "multiplier": 1.65
+    },
+    {
+      "id": "std_roast_pan",
+      "name": "노릇한 구이 요리",
+      "required_tool": "pan",
+      "min_ingredients": 1,
+      "required_tags": ["carb"],
+      "multiplier": 1.65
+    }
+  ]
+}

@@ -1,0 +1,110 @@
+[
+  {
+    "id": "herb",
+    "name": "허브",
+    "emoji": "🌿",
+    "category": "short",
+    "grow_seconds": 600,
+    "seed_cost": 10,
+    "base_yield": 3,
+    "base_price": 8,
+    "tags": ["herb", "aroma"],
+    "aliases": ["허브", "약초", "민트", "바질"]
+  },
+  {
+    "id": "strawberry",
+    "name": "딸기",
+    "emoji": "🍓",
+    "category": "short",
+    "grow_seconds": 1500,
+    "seed_cost": 20,
+    "base_yield": 4,
+    "base_price": 13,
+    "tags": ["fruit", "sweet"],
+    "aliases": ["딸기", "베리"]
+  },
+  {
+    "id": "cabbage",
+    "name": "양배추",
+    "emoji": "🥬",
+    "category": "short",
+    "grow_seconds": 2700,
+    "seed_cost": 30,
+    "base_yield": 4,
+    "base_price": 20,
+    "tags": ["veg", "leaf"],
+    "aliases": ["양배추", "배추", "채소"]
+  },
+  {
+    "id": "carrot",
+    "name": "당근",
+    "emoji": "🥕",
+    "category": "mid",
+    "grow_seconds": 7200,
+    "seed_cost": 40,
+    "base_yield": 5,
+    "base_price": 28,
+    "tags": ["veg", "root"],
+    "aliases": ["당근"]
+  },
+  {
+    "id": "potato",
+    "name": "감자",
+    "emoji": "🥔",
+    "category": "mid",
+    "grow_seconds": 21600,
+    "seed_cost": 80,
+    "base_yield": 8,
+    "base_price": 40,
+    "tags": ["veg", "root", "carb"],
+    "aliases": ["감자"]
+  },
+  {
+    "id": "tomato",
+    "name": "토마토",
+    "emoji": "🍅",
+    "category": "mid",
+    "grow_seconds": 43200,
+    "seed_cost": 120,
+    "base_yield": 10,
+    "base_price": 48,
+    "tags": ["veg", "sour"],
+    "aliases": ["토마토"]
+  },
+  {
+    "id": "wheat",
+    "name": "밀",
+    "emoji": "🌾",
+    "category": "long",
+    "grow_seconds": 86400,
+    "seed_cost": 150,
+    "base_yield": 15,
+    "base_price": 42,
+    "tags": ["grain", "carb"],
+    "aliases": ["밀", "밀가루", "소맥"]
+  },
+  {
+    "id": "chili",
+    "name": "고추",
+    "emoji": "🌶️",
+    "category": "long",
+    "grow_seconds": 172800,
+    "seed_cost": 250,
+    "base_yield": 16,
+    "base_price": 60,
+    "tags": ["spice", "spicy"],
+    "aliases": ["고추", "매운고추", "고춧가루"]
+  },
+  {
+    "id": "apple",
+    "name": "사과",
+    "emoji": "🍎",
+    "category": "long",
+    "grow_seconds": 259200,
+    "seed_cost": 350,
+    "base_yield": 20,
+    "base_price": 60,
+    "tags": ["fruit", "sweet"],
+    "aliases": ["사과", "능금"]
+  }
+]
