@@ -160,18 +160,9 @@ def init_farm_db(db_path: str | None = None) -> None:
                 created_at REAL NOT NULL,
                 pending_push INTEGER NOT NULL DEFAULT 0
             );
-
-            CREATE INDEX IF NOT EXISTS idx_farm_notif_user_id
-                ON farm_notifications (user_id, notif_id DESC);
-            CREATE INDEX IF NOT EXISTS idx_farm_notif_pending
-                ON farm_notifications (pending_push);
-            CREATE INDEX IF NOT EXISTS idx_farm_plots_ready
-                ON farm_plots (alarm_sent, ready_at);
-            CREATE INDEX IF NOT EXISTS idx_auction_status_expires
-                ON auction_listings (status, expires_at);
             """
         )
-        # 기존 farm.db 호환 컬럼 보강
+        # 기존 farm.db 호환 컬럼 보강 (인덱스 생성 전에 반드시 먼저 수행)
         _ensure_column(conn, "farm_profile", "locked_crops_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "farm_profile", "alarm_enabled", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "farm_profile", "sale_alarm_enabled", "INTEGER NOT NULL DEFAULT 0")
@@ -184,6 +175,25 @@ def init_farm_db(db_path: str | None = None) -> None:
         _ensure_column(conn, "farm_breeds", "seed_points", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "farm_breeds", "attempt_count", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "farm_inventory", "avg_hardy", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "auction_listings", "avg_hardy", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "farm_notifications", "pending_push", "INTEGER NOT NULL DEFAULT 0")
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_farm_notif_user_id "
+            "ON farm_notifications (user_id, notif_id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_farm_notif_pending "
+            "ON farm_notifications (pending_push)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_farm_plots_ready "
+            "ON farm_plots (alarm_sent, ready_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_auction_status_expires "
+            "ON auction_listings (status, expires_at)"
+        )
         conn.commit()
 
 
