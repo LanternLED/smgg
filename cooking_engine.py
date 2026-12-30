@@ -202,10 +202,10 @@ def evaluate_cooking(
     step_tuple = tuple(steps)
     raw_cost = sum(CROPS[cid].base_price for cid, _ in steps)
     avg_quality = int(
-        round(sum(ingredient_qualities.get(cid, 25) for cid, _ in steps) / len(steps))
+        round(sum(ingredient_qualities.get(cid, 0) for cid, _ in steps) / len(steps))
     )
     quality_mult = 1.0 + (avg_quality / 100.0) * 0.40
-    rep_mult = 1.0 + max(0, min(5, wholesale_rep_lv)) * 0.06
+    rep_mult = 1.0 + max(0, min(100, wholesale_rep_lv)) * 0.02
 
     hint: MastermindHint | None = None
     cleared = False

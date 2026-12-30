@@ -1,4 +1,4 @@
-"""농사 순수 로직: 날씨, 휴작 보너스, 강인함(2단계 시듦/유찰 보호), RPG 옵션작, 자동 정산."""
+"""농사 순수 로직: 날씨, 휴작 보너스, 강인함(2단계 시듦/유찰 보호), 종자 포인트 개량, 자동 정산."""
 
 from dataclasses import dataclass
 from datetime import date
@@ -7,32 +7,45 @@ import math
 import random
 
 from farm_data import (
-    BREED_LOCK_EXTRA_COST,
-    BREED_REROLL_BASE_COST,
+    AUCTION_INSTANT_SECONDS_PER_CHIP,
+    BREED_MAX_STAT,
     CHIPS_PER_SECOND,
     CROPS,
     FALLOW_MAX_BONUS,
     FALLOW_MAX_HOURS,
     FERTILIZER_YIELD_BONUS,
+    MASTERY_BY_CATEGORY,
+    SEED_POINTS_AUTO_FRESH,
+    SEED_POINTS_FERTILIZER,
+    SEED_POINTS_MANUAL_FRESH,
+    SEED_POINTS_WILTED,
+    WEATHER_ORDER,
     WEATHERS,
     WeatherDef,
     auto_harvest_delay_seconds,
-    greenhouse_speed_reduction,
-    greenhouse_upkeep,
+    greenhouse_yield_bonus,
+    weather_match_bonus,
 )
 
 
 def get_daily_weather(day: date) -> WeatherDef:
-    """날짜 기준으로 서버 전체가 공유하는 결정론적 오늘의 날씨를 반환한다."""
-    digest = hashlib.sha256(f"smgg-weather-{day.isoformat()}".encode("utf-8")).digest()
-    roll = digest[0] % 100
-    if roll < 50:
-        return WEATHERS["sunny"]
-    if roll < 70:
-        return WEATHERS["drought"]
-    if roll < 90:
-        return WEATHERS["rain"]
-    return WEATHERS["frost"]
+    """날짜 기준으로 서버 전체가 공유하는 결정론적 오늘의 날씨(맑음/바람/비 균등)를 반환한다."""
+    digest = hashlib.sha256(f"smgg-weather-v2-{day.isoformat()}".encode("utf-8")).digest()
+    return WEATHERS[WEATHER_ORDER[digest[0] % len(WEATHER_ORDER)]]
+
+
+def resolve_planting_climate_mode(
+    crop_id: str,
+    *,
+    weather: WeatherDef,
+    greenhouse_active: bool,
+) -> str:
+    """심는 시점의 기후 버프 모드를 결정한다 ('greenhouse' | 'weather' | 'none')."""
+    if greenhouse_active:
+        return "greenhouse"
+    if CROPS[crop_id].category == weather.bonus_category:
+        return "weather"
+    return "none"
 
 
 def calc_chip_speedup_cost(remaining_seconds: float) -> int:
@@ -40,6 +53,13 @@ def calc_chip_speedup_cost(remaining_seconds: float) -> int:
     if remaining_seconds <= 0:
         return 0
     return max(1, math.ceil(remaining_seconds) * CHIPS_PER_SECOND)
+
+
+def calc_auction_instant_chip_cost(remaining_seconds: float) -> int:
+    """출품 중인 경매 매물을 즉시 정산하는 데 필요한 칩 수량 (60초 = 1칩)."""
+    if remaining_seconds <= 0:
+        return 0
+    return max(1, math.ceil(remaining_seconds / AUCTION_INSTANT_SECONDS_PER_CHIP))
 
 
 def grade_from_stat(value: int) -> str:
@@ -55,36 +75,61 @@ def grade_from_stat(value: int) -> str:
     return "C"
 
 
-def breed_min_floor(breed_floor_lv: int) -> int:
-    """옵션작 저점 보강 Lv.0~18에 따른 최소 수치 하한선 (5 → 95)."""
-    lv = max(0, min(18, int(breed_floor_lv)))
-    return min(95, 5 + lv * 5)
+def calc_seed_points_gain(
+    *,
+    is_auto: bool,
+    spoil_stage: str,
+    auto_harvest_active: bool = False,
+) -> int:
+    """밭 1칸 수확 시 획득하는 해당 작물 종자 포인트.
+
+    - 수동 신선 수확 (자동 수확 OFF): 5
+    - 자동 신선 수확 (또는 자동 수확 ON 상태의 수동 수확): 3
+    - 시든 작물 수확: 2
+    - 과숙(비료행): 1
+    """
+    if spoil_stage == "fertilizer":
+        return SEED_POINTS_FERTILIZER
+    if spoil_stage == "wilted":
+        return SEED_POINTS_WILTED
+    return SEED_POINTS_AUTO_FRESH if (is_auto or auto_harvest_active) else SEED_POINTS_MANUAL_FRESH
 
 
-def breed_reroll_cost(locked_stat: str | None) -> int:
-    return BREED_REROLL_BASE_COST + (BREED_LOCK_EXTRA_COST if locked_stat else 0)
+def calc_breed_upgrade_cost(current_stat: int) -> int:
+    """현재 수치 N(0~99)에서 1회 개량 시도에 필요한 종자 포인트: N + 1 (100 만렙 시 0)."""
+    n = max(0, min(BREED_MAX_STAT, int(current_stat)))
+    if n >= BREED_MAX_STAT:
+        return 0
+    return n + 1
 
 
-def roll_breed_stats(
-    breed_floor_lv: int,
-    current_stats: dict[str, int] | None = None,
-    locked_stat: str | None = None,
+def calc_breed_success_rate(current_stat: int, boost_lv: int = 0) -> float:
+    """현재 수치 N(0~99)과 종자 개량 숙련 Lv(0~100)에 따른 성공 확률 (0.0~1.0).
+
+    기본 실패확률 = N%, 숙련 Lv당 실패확률의 0.5% 감소 (Lv.100이면 실패확률 절반).
+    """
+    n = max(0, min(BREED_MAX_STAT, int(current_stat)))
+    if n >= BREED_MAX_STAT:
+        return 0.0
+    lv = max(0, min(100, int(boost_lv)))
+    effective_fail = (n / 100.0) * (1.0 - 0.005 * lv)
+    return round(max(0.0, min(1.0, 1.0 - effective_fail)), 6)
+
+
+def attempt_breed_upgrade(
+    current_stat: int,
+    boost_lv: int = 0,
     rng: random.Random | None = None,
-) -> dict[str, int]:
-    """RPG 장비 옵션작 스타일로 맛·강인함·양 3개 옵션을 리롤한다."""
+) -> tuple[bool, int, float]:
+    """단일 항목 종자 개량을 1회 시도한다. 반환: (성공 여부, 결과 수치, 적용 성공확률)."""
+    n = max(0, min(BREED_MAX_STAT, int(current_stat)))
+    if n >= BREED_MAX_STAT:
+        return False, BREED_MAX_STAT, 0.0
+    rate = calc_breed_success_rate(n, boost_lv)
     r = rng or random.Random()
-    floor = breed_min_floor(breed_floor_lv)
-    base = current_stats or {"taste": 20, "hardy": 20, "yield_stat": 20}
-    result: dict[str, int] = {}
-    for key in ("taste", "hardy", "yield_stat"):
-        if locked_stat == key and breed_floor_lv >= 2:
-            result[key] = int(base.get(key, floor))
-        else:
-            raw = min(r.randint(floor, 100), r.randint(floor, 100))
-            if r.random() < 0.12 + min(0.30, breed_floor_lv * 0.015):
-                raw = max(raw, r.randint(max(floor, 75), 100))
-            result[key] = max(floor, min(100, raw))
-    return result
+    if r.random() < rate:
+        return True, n + 1, rate
+    return False, n, rate
 
 
 def calc_fallow_bonus(fallow_seconds: float, *, is_manual: bool) -> float:
@@ -135,17 +180,17 @@ def calc_auction_unsold_rate(hardy: int) -> float:
 def calc_effective_grow_seconds(
     crop_id: str,
     upgrades: dict[str, int],
+    breed_stats: dict[str, int] | None = None,
 ) -> int:
-    """단기 숙련(Lv.100, 최대 -50%) 및 비닐하우스(Lv.10, 최대 -40%)를 반영한 성장 시간(초)."""
+    """카테고리 숙련(단기/중기/장기, 최대 -50%) 및 종자 빠른 성장(최대 -50%)을 반영한 성장 시간(초)."""
     crop = CROPS[crop_id]
-    mult = 1.0
-    if crop.category == "short":
-        short_lv = max(0, min(100, int(upgrades.get("short_mastery", 0))))
-        # Lv.100에서 최대 -50%
-        mult -= min(0.50, short_lv * 0.005)
-    gh_lv = max(0, min(10, int(upgrades.get("greenhouse", 0))))
-    mult -= greenhouse_speed_reduction(gh_lv)
-    return max(20, int(round(crop.grow_seconds * max(0.30, mult))))
+    mastery_key = MASTERY_BY_CATEGORY[crop.category]
+    mastery_lv = max(0, min(100, int(upgrades.get(mastery_key, 0))))
+    upg_mult = max(0.50, 1.0 - mastery_lv * 0.005)
+
+    speed_stat = max(0, min(BREED_MAX_STAT, int((breed_stats or {}).get("speed_stat", 0))))
+    speed_mult = 1.0 - (speed_stat / 100.0) * 0.50
+    return max(15, int(round(crop.grow_seconds * upg_mult * speed_mult)))
 
 
 @dataclass
@@ -159,6 +204,7 @@ class HarvestOutcome:
     fertilizer_gained: int     # 2차 유예 초과 시 비료로 회수된 개수
     spoil_stage: str           # "fresh" | "wilted" | "fertilizer"
     special_trait: str | None
+    seed_points_gained: int = 0
 
 
 def compute_harvest(
@@ -166,26 +212,31 @@ def compute_harvest(
     *,
     breed_stats: dict[str, int],
     upgrades: dict[str, int],
-    weather: WeatherDef,
-    weather_cared: bool,
-    fertilized: bool,
-    fallow_bonus: float,
-    is_auto: bool,
+    climate_mode: str = "none",
+    fertilized: bool = False,
+    fallow_bonus: float = 0.0,
+    is_auto: bool = False,
+    auto_harvest_active: bool = False,
     spoil_stage: str = "fresh",
     auto_delivery_streak: int = 0,
 ) -> HarvestOutcome:
-    """단일 수확 시 수확량·품질·강인함·시듦 단계·비료 회수를 계산한다."""
+    """단일 수확 시 수확량·품질·강인함·시듦 단계·비료 회수·종자 포인트를 계산한다."""
     crop = CROPS[crop_id]
-    taste = int(breed_stats.get("taste", 20))
-    hardy = int(breed_stats.get("hardy", 20))
-    yield_stat = int(breed_stats.get("yield_stat", 20))
+    taste = int(breed_stats.get("taste", 0))
+    hardy = int(breed_stats.get("hardy", 0))
+    yield_stat = int(breed_stats.get("yield_stat", 0))
 
-    gh_lv = max(0, min(10, int(upgrades.get("greenhouse", 0))))
-    short_lv = max(0, min(100, int(upgrades.get("short_mastery", 0))))
+    mastery_key = MASTERY_BY_CATEGORY[crop.category]
+    mastery_lv = max(0, min(100, int(upgrades.get(mastery_key, 0))))
+    gh_lv = max(0, min(100, int(upgrades.get("greenhouse", 0))))
     weather_lv = max(0, min(100, int(upgrades.get("weather_expert", 0))))
     auto_del_lv = max(0, min(100, int(upgrades.get("auto_delivery", 0))))
 
-    upkeep = greenhouse_upkeep(gh_lv) if gh_lv > 0 else 0
+    seed_pts = calc_seed_points_gain(
+        is_auto=is_auto,
+        spoil_stage=spoil_stage,
+        auto_harvest_active=auto_harvest_active,
+    )
 
     # 2차 유예 초과: 작물은 비료용으로만 회수
     if spoil_stage == "fertilizer":
@@ -195,27 +246,24 @@ def compute_harvest(
             quality=0,
             hardy=0,
             gold_earned=0,
-            upkeep_paid=upkeep,
+            upkeep_paid=0,
             fertilizer_gained=1 + (1 if crop.category == "long" else 0),
             spoil_stage="fertilizer",
             special_trait="과숙 → 비료 회수",
+            seed_points_gained=seed_pts,
         )
 
-    yield_mult = 1.0 + (yield_stat / 100.0) * 0.50
-    if crop.category == "short":
-        yield_mult += short_lv * 0.04
+    yield_mult = 1.0 + (yield_stat / 100.0) * 1.0 + mastery_lv * 0.01
     if fertilized:
         yield_mult += FERTILIZER_YIELD_BONUS
-
-    weather_mult = 1.0
-    if gh_lv == 0:
-        if weather_cared and not is_auto:
-            weather_mult += weather.care_bonus + weather_lv * 0.025
-        elif weather.penalty < 0:
-            mitigation = 1.0 - (hardy / 100.0) * 0.60
-            weather_mult += weather.penalty * mitigation
-
     yield_mult += fallow_bonus * 0.5
+
+    climate_mult = 1.0
+    if climate_mode == "weather":
+        climate_mult += weather_match_bonus(weather_lv)
+    elif climate_mode == "greenhouse":
+        climate_mult += greenhouse_yield_bonus(gh_lv)
+
     quality = int(round(taste + fallow_bonus * 100))
     special_trait: str | None = None
     if fallow_bonus >= 0.30:
@@ -223,7 +271,7 @@ def compute_harvest(
     elif fallow_bonus >= 0.15:
         special_trait = "휴작 숙성"
 
-    qty = max(1, int(round(crop.base_yield * max(0.3, yield_mult * weather_mult))))
+    qty = max(1, int(round(crop.base_yield * max(0.3, yield_mult * climate_mult))))
 
     # 1차 유예 초과: 시든 작물 (수확량 60%, 품질·강인함 절반)
     effective_hardy = hardy
@@ -247,17 +295,18 @@ def compute_harvest(
         quality=quality,
         hardy=effective_hardy,
         gold_earned=gold_earned,
-        upkeep_paid=upkeep,
+        upkeep_paid=0,
         fertilizer_gained=0,
         spoil_stage=spoil_stage,
         special_trait=special_trait,
+        seed_points_gained=seed_pts,
     )
 
 
 @dataclass
 class AutoSettleSummary:
     cycles_completed: int
-    crops_harvested: dict[str, tuple[int, int, int]]  # crop_id -> (qty, avg_quality, avg_hardy)
+    crops_harvested: dict[tuple[str, str], tuple[int, int, int]]  # (crop_id, freshness) -> (qty, avg_quality, avg_hardy)
     gold_delta: int
     fertilizer_gained: int
     new_planted_at: float | None
@@ -265,6 +314,8 @@ class AutoSettleSummary:
     new_crop_id: str | None
     new_fallow_since: float | None
     new_fallow_bonus: float
+    new_climate_mode: str = "none"
+    seed_points_gained: int = 0
 
 
 def settle_plot_auto(
@@ -272,9 +323,11 @@ def settle_plot_auto(
     crop_id: str | None,
     planted_at: float | None,
     ready_at: float | None,
+    climate_mode: str = "none",
     breed_stats: dict[str, int],
     upgrades: dict[str, int],
-    weather: WeatherDef,
+    auto_harvest_enabled: bool = True,
+    greenhouse_enabled: bool = False,
     now_ts: float,
     wallet_gold: int,
     auto_delivery_streak: int = 0,
@@ -282,31 +335,31 @@ def settle_plot_auto(
 ) -> AutoSettleSummary:
     """타임스탬프 기반으로 자동 수확·재파종 사이클을 지연 정산한다."""
     auto_lv = max(0, min(20, int(upgrades.get("auto_harvester", 0))))
-    if auto_lv == 0 or crop_id is None or ready_at is None:
-        return AutoSettleSummary(0, {}, 0, 0, planted_at, ready_at, crop_id, None, 0.0)
+    if not auto_harvest_enabled or auto_lv == 0 or crop_id is None or ready_at is None:
+        return AutoSettleSummary(0, {}, 0, 0, planted_at, ready_at, crop_id, None, 0.0, climate_mode, 0)
 
     delay = auto_harvest_delay_seconds(auto_lv)
     if now_ts < ready_at + delay:
-        return AutoSettleSummary(0, {}, 0, 0, planted_at, ready_at, crop_id, None, 0.0)
+        return AutoSettleSummary(0, {}, 0, 0, planted_at, ready_at, crop_id, None, 0.0, climate_mode, 0)
 
     crop = CROPS[crop_id]
-    grow_sec = calc_effective_grow_seconds(crop_id, upgrades)
+    grow_sec = calc_effective_grow_seconds(crop_id, upgrades, breed_stats=breed_stats)
     auto_del_lv = max(0, min(100, int(upgrades.get("auto_delivery", 0))))
-    gh_lv = max(0, min(10, int(upgrades.get("greenhouse", 0))))
-    upkeep = greenhouse_upkeep(gh_lv)
-    hardy = int(breed_stats.get("hardy", 20))
+    gh_lv = max(0, min(100, int(upgrades.get("greenhouse", 0))))
+    gh_active = gh_lv > 0 and bool(greenhouse_enabled)
+    hardy = int(breed_stats.get("hardy", 0))
 
     cycles = 0
     gold = wallet_gold
     gold_delta = 0
-    total_qty = 0
-    quality_sum = 0
-    hardy_sum = 0
+    lot_sums: dict[str, list[int]] = {}  # freshness -> [qty, quality_sum, hardy_sum]
     fert_gain = 0
+    seed_pts_total = 0
     cursor_ready = ready_at
     cur_crop: str | None = crop_id
     cur_planted: float | None = planted_at
     cur_ready: float | None = ready_at
+    cur_climate = climate_mode
     fallow_since: float | None = None
     fallow_bonus = 0.0
 
@@ -318,30 +371,40 @@ def settle_plot_auto(
             crop_id,
             breed_stats=breed_stats,
             upgrades=upgrades,
-            weather=weather,
-            weather_cared=False,
+            climate_mode=cur_climate,
             fertilized=False,
             fallow_bonus=cycle_fallow,
             is_auto=True,
+            auto_harvest_active=True,
             spoil_stage=spoil,
             auto_delivery_streak=auto_delivery_streak,
         )
         cycles += 1
-        gold += outcome.gold_earned - outcome.upkeep_paid
-        gold_delta += outcome.gold_earned - outcome.upkeep_paid
+        gold += outcome.gold_earned
+        gold_delta += outcome.gold_earned
         fert_gain += outcome.fertilizer_gained
+        seed_pts_total += outcome.seed_points_gained
         if auto_del_lv == 0 and outcome.qty > 0:
-            total_qty += outcome.qty
-            quality_sum += outcome.quality * outcome.qty
-            hardy_sum += outcome.hardy * outcome.qty
+            fresh_key = "wilted" if spoil == "wilted" else "fresh"
+            bucket = lot_sums.setdefault(fresh_key, [0, 0, 0])
+            bucket[0] += outcome.qty
+            bucket[1] += outcome.quality * outcome.qty
+            bucket[2] += outcome.hardy * outcome.qty
 
         replant_time = harvest_time
-        if gold >= crop.seed_cost + upkeep:
+        if gold >= crop.seed_cost:
             gold -= crop.seed_cost
             gold_delta -= crop.seed_cost
+            replant_day = date.fromtimestamp(replant_time)
+            replant_weather = get_daily_weather(replant_day)
             cur_crop = crop_id
             cur_planted = replant_time
             cur_ready = replant_time + grow_sec
+            cur_climate = resolve_planting_climate_mode(
+                crop_id,
+                weather=replant_weather,
+                greenhouse_active=gh_active,
+            )
             cursor_ready = cur_ready
             fallow_since = None
             fallow_bonus = calc_fallow_bonus(delay, is_manual=False)
@@ -349,17 +412,19 @@ def settle_plot_auto(
             cur_crop = None
             cur_planted = None
             cur_ready = None
+            cur_climate = "none"
             fallow_since = replant_time
             fallow_bonus = 0.0
             break
 
-    harvested: dict[str, tuple[int, int, int]] = {}
-    if total_qty > 0:
-        harvested[crop_id] = (
-            total_qty,
-            int(round(quality_sum / total_qty)),
-            int(round(hardy_sum / total_qty)),
-        )
+    harvested: dict[tuple[str, str], tuple[int, int, int]] = {}
+    for fresh_key, (qty_sum, quality_sum, hardy_sum) in lot_sums.items():
+        if qty_sum > 0:
+            harvested[(crop_id, fresh_key)] = (
+                qty_sum,
+                int(round(quality_sum / qty_sum)),
+                int(round(hardy_sum / qty_sum)),
+            )
 
     return AutoSettleSummary(
         cycles_completed=cycles,
@@ -371,4 +436,6 @@ def settle_plot_auto(
         new_crop_id=cur_crop,
         new_fallow_since=fallow_since,
         new_fallow_bonus=fallow_bonus,
+        new_climate_mode=cur_climate,
+        seed_points_gained=seed_pts_total,
     )

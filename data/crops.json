@@ -5,9 +5,9 @@
     "emoji": "🌿",
     "category": "short",
     "grow_seconds": 600,
-    "seed_cost": 10,
+    "seed_cost": 0,
     "base_yield": 3,
-    "base_price": 8,
+    "base_price": 6,
     "tags": ["herb", "aroma"],
     "aliases": ["허브", "약초", "민트", "바질"]
   },

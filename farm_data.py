@@ -13,25 +13,30 @@ DATA_DIR = Path(__file__).resolve().parent / "data"
 # ── 경제 및 시간 상수 ─────────────────────────────────────────────
 AUTO_DELETE_SECONDS = 600     # 메시지 자동 회수 (10분)
 CHIPS_PER_SECOND = 1          # 1초 = 1칩 (20분 = 1,200칩, 2시간 = 7,200칩)
+AUCTION_INSTANT_SECONDS_PER_CHIP = 60  # 출품 매물 즉시정산: 60초당 1칩 (24시간 = 1,440칩)
 AUCTION_DURATION_SECONDS = 86400  # 경매장 출품 유지 시간 (24시간)
-NPC_WAIT_SECONDS = 7200       # 요리사 재료 NPC 정규 조달 대기시간 (2시간)
+NOTIFICATION_LOG_LIMIT = 20       # 플레이어별 최근 알림 로그 최대 보관 개수
+NPC_WAIT_SECONDS = 7200           # 요리사 재료 NPC 정규 조달 대기시간 (2시간)
 NPC_BUY_MARKUP = 1.20         # NPC 작물 구매가: 기본가의 120%
 
 STARTING_PLOTS = 2
 MAX_PLOTS = 100
 
-BREED_REROLL_BASE_COST = 40   # 품종 옵션작 1회 기본 비용 (골드)
-BREED_LOCK_EXTRA_COST = 60    # 옵션 잠금 1개당 추가 비용 (골드)
-FERTILIZER_CROP_COST = 3      # 잉여/시든 작물 3개 → 만능 비료 1개
+BREED_MAX_STAT = 100              # 품종 개량 항목별 최대 수치 (0 → 100)
+SEED_POINTS_MANUAL_FRESH = 5      # 수동 신선 수확 시 밭 1칸당 종자 포인트
+SEED_POINTS_AUTO_FRESH = 3        # 자동 신선 수확 시 밭 1칸당 종자 포인트
+SEED_POINTS_WILTED = 2            # 시든 작물 수확 시 밭 1칸당 종자 포인트
+SEED_POINTS_FERTILIZER = 1        # 과숙(비료행) 수확 시 밭 1칸당 종자 포인트
+FERTILIZER_CROP_COST = 3          # 잉여/시든 작물 3개 → 만능 비료 1개
 FERTILIZER_YIELD_BONUS = 0.25  # 비료 적용 시 수확량 +25%
 FALLOW_MAX_HOURS = 12.0       # 휴작 보너스 최대 충전 시간 (12시간)
 FALLOW_MAX_BONUS = 0.40       # 수동 휴작 최대 보너스 (+40%, 자동은 50%인 +20%)
 
 
 def land_expand_cost(current_plots: int) -> int:
-    """밭 1칸 확장 비용: (현재 보유 칸 + 1)² × 100G."""
-    nxt = current_plots + 1
-    return (nxt * nxt) * 100
+    """밭 1칸 확장 비용: (현재 보유 칸)² × 100G (3칸=400G, 4칸=900G … 100칸=980,100G)."""
+    cur = max(1, int(current_plots))
+    return (cur * cur) * 100
 
 
 @dataclass(frozen=True)
@@ -53,17 +58,21 @@ class WeatherDef:
     id: str
     name: str
     emoji: str
-    penalty: float
-    care_name: str
-    care_cost: int
-    care_bonus: float
+    bonus_category: str       # "short" | "mid" | "long"
+    category_label: str
 
 
 WEATHERS: dict[str, WeatherDef] = {
-    "sunny": WeatherDef("sunny", "맑음", "☀️", 0.0, "영양 관수", 10, 0.15),
-    "drought": WeatherDef("drought", "가뭄", "🌵", -0.25, "물뿌리개", 12, 0.22),
-    "rain": WeatherDef("rain", "폭우", "🌧️", -0.25, "배수로 정비", 12, 0.22),
-    "frost": WeatherDef("frost", "서리", "❄️", -0.45, "보온 덮개", 18, 0.30),
+    "sunny": WeatherDef("sunny", "맑음", "☀️", "short", "단기"),
+    "windy": WeatherDef("windy", "바람", "💨", "mid", "중기"),
+    "rain": WeatherDef("rain", "비", "🌧️", "long", "장기"),
+}
+
+WEATHER_ORDER: tuple[str, ...] = ("sunny", "windy", "rain")
+MASTERY_BY_CATEGORY: dict[str, str] = {
+    "short": "short_mastery",
+    "mid": "mid_mastery",
+    "long": "long_mastery",
 }
 
 
@@ -92,25 +101,43 @@ FARM_UPGRADES: dict[str, UpgradeDef] = {
         max_level=100,
         base_cost=40,
         growth_rate=1.12,
-        summary="단기(1~45분) 수확량 +4%/Lv · 성장 최대 -50%",
+        summary="단기(1~45분) 수확량 +1%/Lv · 성장 -0.5%/Lv (최대 -50%)",
     ),
-    "breed_floor": UpgradeDef(
-        id="breed_floor",
-        name="옵션작 저점 보강",
-        tree="manual",
-        max_level=18,
-        base_cost=60,
-        growth_rate=1.35,
-        summary="품종 개량 최소 수치 +5/Lv (최대 95) · Lv.2 잠금 해금",
-    ),
-    "weather_expert": UpgradeDef(
-        id="weather_expert",
-        name="기상 대책 숙련",
+    "mid_mastery": UpgradeDef(
+        id="mid_mastery",
+        name="중기 작물 숙련",
         tree="manual",
         max_level=100,
         base_cost=45,
         growth_rate=1.12,
-        summary="수동 날씨 대책 보너스 +2.5%/Lv · 소모 비용 할인",
+        summary="중기(1~18시간) 수확량 +1%/Lv · 성장 -0.5%/Lv (최대 -50%)",
+    ),
+    "long_mastery": UpgradeDef(
+        id="long_mastery",
+        name="장기 작물 숙련",
+        tree="manual",
+        max_level=100,
+        base_cost=50,
+        growth_rate=1.12,
+        summary="장기(1~3일) 수확량 +1%/Lv · 성장 -0.5%/Lv (최대 -50%)",
+    ),
+    "breed_boost": UpgradeDef(
+        id="breed_boost",
+        name="종자 개량 숙련",
+        tree="manual",
+        max_level=100,
+        base_cost=80,
+        growth_rate=1.11,
+        summary="종자 개량 실패확률 -0.5%/Lv (Lv.100 시 실패확률 절반)",
+    ),
+    "weather_expert": UpgradeDef(
+        id="weather_expert",
+        name="날씨 보너스 강화",
+        tree="manual",
+        max_level=100,
+        base_cost=50,
+        growth_rate=1.12,
+        summary="심는 시점 날씨 일치 수확 보너스 20% + 0.8%/Lv (최대 +100%)",
     ),
     # ── 자동화 트리 ──
     "auto_harvester": UpgradeDef(
@@ -120,16 +147,16 @@ FARM_UPGRADES: dict[str, UpgradeDef] = {
         max_level=20,
         base_cost=70,
         growth_rate=1.32,
-        summary="방치 시 자동 재파종 (대기 8시간 → Lv.20 1분)",
+        summary="방치 시 자동 재파종 (대기 8시간 → Lv.20 1분 · ON/OFF 가능)",
     ),
     "greenhouse": UpgradeDef(
         id="greenhouse",
         name="비닐하우스",
         tree="auto",
-        max_level=10,
-        base_cost=120,
-        growth_rate=1.55,
-        summary="날씨 무효화 · 전 작물 성장 -4%/Lv (최대 -40%)",
+        max_level=100,
+        base_cost=55,
+        growth_rate=1.12,
+        summary="ON 시 날씨 보너스 대신 전 작물 수확량 +0.5%/Lv (최대 +50%)",
     ),
     "auto_delivery": UpgradeDef(
         id="auto_delivery",
@@ -150,6 +177,15 @@ FARM_UPGRADES: dict[str, UpgradeDef] = {
         growth_rate=1.30,
         summary="경매장 1회 출품 묶음 크기 +3개/Lv (기본 3개 → 최대 63개)",
     ),
+    "auction_slots": UpgradeDef(
+        id="auction_slots",
+        name="경매 슬롯 확장",
+        tree="market",
+        max_level=20,
+        base_cost=65,
+        growth_rate=1.32,
+        summary="경매장 동시 출품 가능 건수 +1건/Lv (기본 2건 → 최대 22건)",
+    ),
 }
 
 
@@ -163,22 +199,28 @@ def auto_harvest_delay_seconds(level: int) -> int:
     return max(60, int(round(28800.0 * ratio)))
 
 
-def greenhouse_speed_reduction(level: int) -> float:
-    lv = max(0, min(10, int(level)))
-    return min(0.40, lv * 0.04)
+def weather_match_bonus(level: int) -> float:
+    """심는 시점 날씨 일치 수확량 보너스: 기본 +20% + 0.8%/Lv (Lv.100 시 +100%)."""
+    lv = max(0, min(100, int(level)))
+    return round(0.20 + lv * 0.008, 4)
 
 
-def greenhouse_upkeep(level: int) -> int:
-    lv = max(0, min(10, int(level)))
-    if lv == 0:
-        return 0
-    return 4 + lv * 2
+def greenhouse_yield_bonus(level: int) -> float:
+    """비닐하우스 ON 시 전 작물 수확량 보너스: 0% + 0.5%/Lv (Lv.100 시 +50%)."""
+    lv = max(0, min(100, int(level)))
+    return round(lv * 0.005, 4)
 
 
 def auction_bundle_capacity(level: int) -> int:
     """경매장 1묶음당 최대 출품 개수 (기본 3개 + 3/Lv)."""
     lv = max(0, min(20, int(level)))
     return 3 + lv * 3
+
+
+def auction_slot_capacity(level: int) -> int:
+    """경매장 동시 등록 가능 매물 건수 (기본 2건 + 1/Lv, 최대 22건)."""
+    lv = max(0, min(20, int(level)))
+    return 2 + lv
 
 
 @dataclass(frozen=True)

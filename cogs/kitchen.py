@@ -47,7 +47,7 @@ def _deduct_chips_strict(user_scores: dict[str, Any], cost: int) -> bool:
 def _build_kitchen_embed(
     user_name: str,
     profile: dict[str, Any],
-    crops_inv: list[dict[str, Any]],
+    crop_totals: dict[str, int],
     dishes_inv: list[dict[str, Any]],
     commission: dict[str, Any] | None,
     note: str = "",
@@ -82,9 +82,9 @@ def _build_kitchen_embed(
 
     crops_txt = (
         " · ".join(
-            f"{CROPS[i['item_id']].emoji}{CROPS[i['item_id']].name}×{i['qty']}"
-            for i in crops_inv
-            if i["item_id"] in CROPS
+            f"{CROPS[cid].emoji}{CROPS[cid].name}×{crop_totals[cid]}"
+            for cid in CROP_ORDER
+            if crop_totals.get(cid, 0) > 0
         )
         or "보유 재료 없음 (농사 또는 요리상점 구매 이용)"
     )
@@ -147,7 +147,7 @@ class KitchenMainView(discord.ui.View):
             await interaction.response.send_message("본인만 조작할 수 있습니다.", ephemeral=True)
             return
 
-        def _assign() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        def _assign() -> tuple[dict[str, Any], dict[str, int], list[dict[str, Any]], dict[str, Any]]:
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 profile, _, _ = farm_db.settle_user_farm(conn, str(self.user_id))
@@ -158,16 +158,16 @@ class KitchenMainView(discord.ui.View):
                         (str(self.user_id),),
                     ).fetchone()
                 )
-                crops_inv = farm_db.get_inventory(conn, str(self.user_id), "crop")
+                crop_totals = farm_db.get_crop_totals(conn, str(self.user_id))
                 dishes_inv = farm_db.get_inventory(conn, str(self.user_id), "dish")
                 conn.commit()
-                return profile, crops_inv, dishes_inv, comm
+                return profile, crop_totals, dishes_inv, comm
 
-        profile, crops_inv, dishes_inv, comm = await asyncio.to_thread(_assign)
+        profile, crop_totals, dishes_inv, comm = await asyncio.to_thread(_assign)
         embed = _build_kitchen_embed(
             interaction.user.display_name,
             profile,
-            crops_inv,
+            crop_totals,
             dishes_inv,
             comm,
             "📜 새로운 시그니처 의뢰를 받았습니다!",
@@ -180,7 +180,7 @@ class KitchenMainView(discord.ui.View):
             await interaction.response.send_message("본인만 조작할 수 있습니다.", ephemeral=True)
             return
 
-        def _sell() -> tuple[str, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+        def _sell() -> tuple[str, dict[str, Any], dict[str, int], list[dict[str, Any]], dict[str, Any] | None]:
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 dishes = farm_db.get_inventory(conn, str(self.user_id), "dish")
@@ -200,7 +200,7 @@ class KitchenMainView(discord.ui.View):
                         (total_gold, str(self.user_id)),
                     )
                 profile = farm_db.ensure_profile(conn, str(self.user_id))
-                crops_inv = farm_db.get_inventory(conn, str(self.user_id), "crop")
+                crop_totals = farm_db.get_crop_totals(conn, str(self.user_id))
                 comm_row = conn.execute(
                     "SELECT * FROM kitchen_commissions WHERE user_id = ?",
                     (str(self.user_id),),
@@ -211,10 +211,10 @@ class KitchenMainView(discord.ui.View):
                     if total_qty > 0
                     else "판매할 완성 요리가 없습니다."
                 )
-                return msg, profile, crops_inv, [], (dict(comm_row) if comm_row else None)
+                return msg, profile, crop_totals, [], (dict(comm_row) if comm_row else None)
 
-        msg, profile, crops_inv, dishes_inv, comm = await asyncio.to_thread(_sell)
-        embed = _build_kitchen_embed(interaction.user.display_name, profile, crops_inv, dishes_inv, comm, msg)
+        msg, profile, crop_totals, dishes_inv, comm = await asyncio.to_thread(_sell)
+        embed = _build_kitchen_embed(interaction.user.display_name, profile, crop_totals, dishes_inv, comm, msg)
         await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="📖 도감", style=discord.ButtonStyle.secondary, row=0)
@@ -600,22 +600,22 @@ class KitchenCog(commands.Cog):
     @commands.command(name="주방")
     async def kitchen_cmd(self, ctx: commands.Context) -> None:
         def _load() -> tuple[
-            dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None, list[str]
+            dict[str, Any], dict[str, int], list[dict[str, Any]], dict[str, Any] | None, list[str]
         ]:
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 profile, _, logs = farm_db.settle_user_farm(conn, str(ctx.author.id))
-                crops_inv = farm_db.get_inventory(conn, str(ctx.author.id), "crop")
+                crop_totals = farm_db.get_crop_totals(conn, str(ctx.author.id))
                 dishes_inv = farm_db.get_inventory(conn, str(ctx.author.id), "dish")
                 comm_row = conn.execute(
                     "SELECT * FROM kitchen_commissions WHERE user_id = ?",
                     (str(ctx.author.id),),
                 ).fetchone()
                 conn.commit()
-                return profile, crops_inv, dishes_inv, (dict(comm_row) if comm_row else None), logs
+                return profile, crop_totals, dishes_inv, (dict(comm_row) if comm_row else None), logs
 
-        profile, crops_inv, dishes_inv, comm, logs = await asyncio.to_thread(_load)
-        embed = _build_kitchen_embed(ctx.author.display_name, profile, crops_inv, dishes_inv, comm, "\n".join(logs))
+        profile, crop_totals, dishes_inv, comm, logs = await asyncio.to_thread(_load)
+        embed = _build_kitchen_embed(ctx.author.display_name, profile, crop_totals, dishes_inv, comm, "\n".join(logs))
         await ctx.send(
             embed=embed,
             view=KitchenMainView(self, ctx.author.id, ctx.channel.id),
@@ -712,10 +712,7 @@ class KitchenCog(commands.Cog):
                 return f"🔒 해금되지 않은 도구입니다: {', '.join(sorted(missing_tools))} (`손목걸고 요리상점`에서 해금)"
 
             needed = Counter(cid for cid, _ in steps)
-            inv_map = {
-                str(i["item_id"]): int(i["qty"])
-                for i in farm_db.get_inventory(conn, uid, "crop")
-            }
+            inv_map = farm_db.get_crop_totals(conn, uid)
             lacking = [
                 f"{CROPS[cid].name}({inv_map.get(cid, 0)}/{cnt})"
                 for cid, cnt in needed.items()
@@ -727,8 +724,8 @@ class KitchenCog(commands.Cog):
 
             qualities: dict[str, int] = {}
             for cid, cnt in needed.items():
-                res = farm_db.consume_inventory_item(conn, uid, "crop", cid, cnt)
-                qualities[cid] = res[0] if res is not None else 25
+                res = farm_db.consume_crop_lots(conn, uid, cid, cnt, prefer="best")
+                qualities[cid] = res[0] if res is not None else 0
 
             comm_row = conn.execute(
                 "SELECT * FROM kitchen_commissions WHERE user_id = ?",
