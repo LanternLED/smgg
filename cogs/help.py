@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_PREFIX = "손목걸고 "
 LAUNCHER_TIMEOUT_SECONDS = 30
 HELP_VIEW_TIMEOUT_SECONDS = 180
+DICTIONARY_SOURCE_NOTICE = (
+    "단어사전 및 타자연습 예문 출처: 국립국어원 표준국어대사전 (2025년 5월 기준)"
+)
 
 
 @dataclass(frozen=True)
@@ -156,7 +159,10 @@ HELP_CATEGORIES: tuple[HelpCategory, ...] = (
                 description="진행 중인 무한퀴즈·무한타자·필사·요리 모드 즉시 종료",
             ),
         ),
-        note="타자연습·필사는 복사 붙여넣기 방지를 위해 삽입된 특수기호를 빼고 입력하세요.",
+        note=(
+            "타자연습·필사는 복사 붙여넣기 방지를 위해 삽입된 특수기호를 빼고 입력하세요.\n"
+            f"{DICTIONARY_SOURCE_NOTICE}"
+        ),
     ),
     HelpCategory(
         key="farm_kitchen",
@@ -266,7 +272,7 @@ def build_help_embed(
             if is_admin
             else "이 메시지는 나에게만 보입니다 · 3분 후 선택 메뉴가 만료됩니다"
         )
-        embed.set_footer(text=footer_text)
+        embed.set_footer(text=f"{footer_text}\n{DICTIONARY_SOURCE_NOTICE}")
         return embed
 
     category = _CATEGORY_MAP[category_key]

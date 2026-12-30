@@ -77,6 +77,19 @@ def test_all_help_embeds_within_discord_limits():
             assert total <= 6000
 
 
+def test_dictionary_source_notice_included():
+    notice = help_cog.DICTIONARY_SOURCE_NOTICE
+    assert "국립국어원 표준국어대사전 (2025년 5월 기준)" in notice
+
+    for is_admin in (False, True):
+        overview = help_cog.build_help_embed("overview", is_admin=is_admin)
+        assert overview.footer.text is not None
+        assert overview.footer.text.endswith(notice)
+
+        study = help_cog.build_help_embed("study", is_admin=is_admin)
+        assert notice in _embed_all_text(study)
+
+
 def test_launcher_sends_ephemeral_per_clicker_role_and_deletes_on_author():
     class FakeResponse:
         def __init__(self):
