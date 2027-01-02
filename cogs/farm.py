@@ -21,6 +21,8 @@ from farm_data import (
     FARM_UPGRADES,
     FERTILIZER_CROP_COST,
     NOTIFICATION_LOG_LIMIT,
+    NPC_AUTO_BUY_CHANCE,
+    NPC_MANUAL_BUY_CHANCE,
     auction_bundle_capacity,
     auction_slot_capacity,
     format_duration,
@@ -32,6 +34,7 @@ from farm_data import (
 from farm_engine import (
     attempt_breed_upgrade,
     calc_auction_instant_chip_cost,
+    calc_auction_instant_settle_chips,
     calc_auction_unsold_payout,
     calc_auction_unsold_rate,
     calc_breed_success_rate,
@@ -1268,7 +1271,11 @@ def _build_farm_shop_guide_embed() -> discord.Embed:
             "• **경매장 출품:** 24시간 등록, 유찰 시 강인함 보호율(50~100%) 정산\n"
             "• **전량 자동판매:** 잠금 제외 작물을 묶음 단위로 대기열 등록 → 빈 슬롯에 자동 출품 "
             "(기준가로 유저 구매 가능, 미판매 시 감가 정산 골드×1초 · 최대 24시간 후 정산)\n"
-            "• **출품 즉시정산:** 남은 시간 60초당 1칩으로 유찰 보호가 즉시 수령\n"
+            f"• **📚 고전 명작 NPC 매입:** 자동판매 **{int(round(NPC_AUTO_BUY_CHANCE * 100))}%** / "
+            f"수동판매 **{int(round(NPC_MANUAL_BUY_CHANCE * 100))}%** 확률로 동서양 고전 주인공이 "
+            "만료 전 랜덤 시점에 방문해 ✨신선·🥀시든 작물을 기준가로 매입 *(🦠망한 작물 제외)*\n"
+            "• **출품 즉시정산:** 남은 시간 60초당 1칩으로 즉시 정산 "
+            "*(NPC 방문 예정 매물은 방문 시점까지만 칩 차감 → 칩 절약 + 즉시 정가 매입)*\n"
             f"• **비료 제작:** 🦠망한 작물 동일 {FERTILIZER_CROP_COST}개 → 만능 비료 1개"
         ),
         inline=False,
@@ -1638,8 +1645,12 @@ class FarmShopView(discord.ui.View):
             await interaction.response.send_message("즉시 정산할 진행 중인 경매 매물이 없습니다.", ephemeral=True)
             return
 
-        rem = max(0.0, float(listing["expires_at"]) - now)
-        cost = calc_auction_instant_chip_cost(rem)
+        npc_buy_at = listing.get("npc_buy_at")
+        cost, saved_chips = calc_auction_instant_settle_chips(
+            float(listing["expires_at"]),
+            now,
+            npc_buy_at=float(npc_buy_at) if npc_buy_at is not None else None,
+        )
         if cost > 0:
             _, ok_chip = await utils.update_user(self.user_id, lambda st: _deduct_chips_strict(st, cost))
             if not ok_chip:
@@ -1665,8 +1676,13 @@ class FarmShopView(discord.ui.View):
                 self.user_id,
                 lambda st: st.__setitem__("chips", int(st.get("chips", 0)) + cost),
             )
-        elif ok_s and cost > 0:
-            msg += f" (-{cost:,}칩)"
+        elif ok_s:
+            if cost > 0 and saved_chips > 0:
+                msg += f" (-{cost:,}칩 · NPC 방문으로 {saved_chips:,}칩 절약)"
+            elif cost == 0 and saved_chips > 0:
+                msg += f" (0칩 · NPC 이미 도착 · {saved_chips:,}칩 절약)"
+            elif cost > 0:
+                msg += f" (-{cost:,}칩)"
 
         profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
         embed = _build_farm_shop_embed(

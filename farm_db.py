@@ -33,8 +33,10 @@ from farm_engine import (
     calc_crop_listing_unit_price,
     calc_effective_grow_seconds,
     calc_fallow_bonus,
+    calc_npc_buyer_payout,
     get_daily_weather,
     resolve_planting_climate_mode,
+    roll_npc_auction_visit,
     settle_plot_auto,
 )
 
@@ -138,6 +140,8 @@ def init_farm_db(db_path: str | None = None) -> None:
                 is_auto_queue INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 expires_at REAL NOT NULL,
+                npc_buy_at REAL,
+                npc_buyer_name TEXT,
                 status TEXT NOT NULL DEFAULT 'open'
             );
 
@@ -207,6 +211,8 @@ def init_farm_db(db_path: str | None = None) -> None:
         _ensure_column(conn, "auction_listings", "avg_hardy", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "auction_listings", "freshness", "TEXT NOT NULL DEFAULT 'fresh'")
         _ensure_column(conn, "auction_listings", "is_auto_queue", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "auction_listings", "npc_buy_at", "REAL")
+        _ensure_column(conn, "auction_listings", "npc_buyer_name", "TEXT")
         _ensure_column(conn, "farm_notifications", "pending_push", "INTEGER NOT NULL DEFAULT 0")
 
         conn.execute(
@@ -224,6 +230,10 @@ def init_farm_db(db_path: str | None = None) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_auction_status_expires "
             "ON auction_listings (status, expires_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_auction_status_npc_buy "
+            "ON auction_listings (status, npc_buy_at)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_auction_queue_seller "
@@ -697,8 +707,9 @@ def has_background_farm_work(conn: sqlite3.Connection, now_ts: float) -> bool:
     ).fetchone():
         return True
     if conn.execute(
-        "SELECT 1 FROM auction_listings WHERE status = 'open' AND expires_at <= ? LIMIT 1",
-        (float(now_ts),),
+        "SELECT 1 FROM auction_listings WHERE status = 'open' "
+        "AND (expires_at <= ? OR (npc_buy_at IS NOT NULL AND npc_buy_at <= ?)) LIMIT 1",
+        (float(now_ts), float(now_ts)),
     ).fetchone():
         return True
     if conn.execute(
@@ -843,12 +854,13 @@ def pop_due_sale_pushes(
     now_ts: float,
 ) -> list[tuple[str, str, list[str]]]:
     """만료 경매를 정산하고 대기 중인 판매·유찰 푸시 알림을 꺼낸다."""
-    # 만료된 전체 경매 정산 (판매 알림 ON 유저는 pending_push=1로 적재됨)
+    # 만료·NPC 방문 도달 경매 전체 정산 (판매 알림 ON 유저는 pending_push=1로 적재됨)
     expired_sellers = [
         str(r["seller_id"])
         for r in conn.execute(
-            "SELECT DISTINCT seller_id FROM auction_listings WHERE status = 'open' AND expires_at <= ?",
-            (float(now_ts),),
+            "SELECT DISTINCT seller_id FROM auction_listings WHERE status = 'open' "
+            "AND (expires_at <= ? OR (npc_buy_at IS NOT NULL AND npc_buy_at <= ?))",
+            (float(now_ts), float(now_ts)),
         ).fetchall()
     ]
     for seller_id in expired_sellers:
@@ -935,12 +947,44 @@ def get_auction_queue(conn: sqlite3.Connection, seller_id: str) -> list[dict[str
     return [dict(r) for r in rows]
 
 
+def _has_korean_batchim(text: str) -> bool:
+    for ch in reversed(text.strip()):
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            return (code - 0xAC00) % 28 != 0
+    return False
+
+
+def _format_npc_purchase_message(
+    listing_id: int,
+    crop_id: str,
+    qty: int,
+    payout: int,
+    npc_name: str | None,
+    *,
+    is_auto_queue: bool,
+    is_instant: bool = False,
+    promoted: int = 0,
+) -> str:
+    crop = CROPS[crop_id]
+    mode_tag = "자동판매 " if is_auto_queue else "경매 "
+    action_txt = "정가 즉시 매입" if is_instant else "정가 매입"
+    promo_txt = f" · 대기열 {promoted}건 자동 출품" if promoted > 0 else ""
+    name = str(npc_name or "NPC")
+    josa = "이" if _has_korean_batchim(name) else "가"
+    return (
+        f"📚 **{name}**{josa} {mode_tag}#{listing_id} "
+        f"{crop.emoji}{crop.name}×{qty} {action_txt}! (+{payout:,}G{promo_txt})"
+    )
+
+
 def promote_auction_queue(
     conn: sqlite3.Connection,
     seller_id: str,
     *,
     now_ts: float | None = None,
     limit: int | None = None,
+    rng: random.Random | None = None,
 ) -> int:
     """빈 경매 슬롯이 있는 만큼 경매 대기열에서 자동으로 출품한다."""
     uid = str(seller_id)
@@ -969,12 +1013,21 @@ def promote_auction_queue(
     promoted = 0
     for qrow in queued:
         dur = max(1, int(qrow["duration_seconds"]))
+        freshness = str(qrow["freshness"] or "fresh")
+        npc_buy_at, npc_buyer_name = roll_npc_auction_visit(
+            is_auto_queue=True,
+            freshness=freshness,
+            created_at=float(now),
+            duration_seconds=float(dur),
+            rng=rng,
+        )
         conn.execute(
             """
             INSERT INTO auction_listings
                 (seller_id, crop_id, qty, unit_price, avg_quality, avg_hardy,
-                 freshness, is_auto_queue, created_at, expires_at, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open')
+                 freshness, is_auto_queue, created_at, expires_at,
+                 npc_buy_at, npc_buyer_name, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'open')
             """,
             (
                 uid,
@@ -983,9 +1036,11 @@ def promote_auction_queue(
                 int(qrow["unit_price"]),
                 int(qrow["avg_quality"]),
                 int(qrow["avg_hardy"]),
-                str(qrow["freshness"] or "fresh"),
+                freshness,
                 float(now),
                 float(now) + dur,
+                npc_buy_at,
+                npc_buyer_name,
             ),
         )
         conn.execute("DELETE FROM auction_queue WHERE queue_id = ?", (int(qrow["queue_id"]),))
@@ -999,22 +1054,29 @@ def settle_expired_auctions(
     now_ts: float,
     *,
     push_notify: bool = False,
+    rng: random.Random | None = None,
 ) -> list[str]:
-    """만료된 경매장 출품을 강인함 보호율(50~100%)로 정산하고, 빈 슬롯에 대기열을 순차 자동 출품한다."""
+    """만료되거나 고전 NPC가 방문한 경매 출품을 시간순으로 정산하고, 빈 슬롯에 대기열을 순차 자동 출품한다."""
     uid = str(seller_id)
     logs: list[str] = []
     seller_prof = ensure_profile(conn, uid, now_ts)
     want_push = push_notify and bool(seller_prof.get("sale_alarm_enabled", 0))
 
-    # 방치/오프라인 동안 여러 웨이브가 연속 만료된 경우까지 시간순으로 정확히 정산
+    # 방치/오프라인 동안 여러 웨이브가 연속 만료·NPC 방문된 경우까지 시간순으로 정확히 정산
     for _ in range(500):
         rows = conn.execute(
             """
-            SELECT * FROM auction_listings
-            WHERE seller_id = ? AND status = 'open' AND expires_at <= ?
-            ORDER BY expires_at ASC, listing_id ASC
+            SELECT *,
+                   CASE
+                       WHEN npc_buy_at IS NOT NULL AND npc_buy_at < expires_at THEN npc_buy_at
+                       ELSE expires_at
+                   END AS settle_at
+            FROM auction_listings
+            WHERE seller_id = ? AND status = 'open'
+              AND (expires_at <= ? OR (npc_buy_at IS NOT NULL AND npc_buy_at <= ?))
+            ORDER BY settle_at ASC, listing_id ASC
             """,
-            (uid, float(now_ts)),
+            (uid, float(now_ts), float(now_ts)),
         ).fetchall()
         if not rows:
             break
@@ -1025,6 +1087,40 @@ def settle_expired_auctions(
             hardy = int(row["avg_hardy"])
             freshness = str(row["freshness"] or "fresh")
             is_auto_q = bool(row["is_auto_queue"])
+            npc_buy_at = row["npc_buy_at"]
+
+            if (
+                npc_buy_at is not None
+                and float(npc_buy_at) <= float(now_ts)
+                and freshness != "ruined"
+            ):
+                settle_ts = min(float(row["expires_at"]), float(npc_buy_at))
+                payout = calc_npc_buyer_payout(cid, qty, freshness)
+                conn.execute(
+                    "UPDATE auction_listings SET status = 'npc_bought' WHERE listing_id = ?",
+                    (int(row["listing_id"]),),
+                )
+                conn.execute("UPDATE farm_profile SET gold = gold + ? WHERE user_id = ?", (payout, uid))
+                msg = _format_npc_purchase_message(
+                    int(row["listing_id"]),
+                    cid,
+                    qty,
+                    payout,
+                    row["npc_buyer_name"],
+                    is_auto_queue=is_auto_q,
+                )
+                logs.append(msg)
+                add_notification(
+                    conn,
+                    uid,
+                    "npc_sale",
+                    msg,
+                    created_at=settle_ts,
+                    push=want_push,
+                )
+                promote_auction_queue(conn, uid, now_ts=settle_ts, limit=1, rng=rng)
+                continue
+
             rate = calc_auction_unsold_rate(hardy)
             payout = calc_auction_unsold_payout(cid, qty, hardy, freshness)
             conn.execute(
@@ -1053,10 +1149,10 @@ def settle_expired_auctions(
                 push=want_push,
             )
             # 슬롯이 빈 시점(expires_at) 기준으로 즉시 다음 대기열 1건 승격
-            promote_auction_queue(conn, uid, now_ts=float(row["expires_at"]), limit=1)
+            promote_auction_queue(conn, uid, now_ts=float(row["expires_at"]), limit=1, rng=rng)
 
     # 남은 빈 슬롯이 있다면 현재 시각 기준으로 대기열 보충
-    promote_auction_queue(conn, uid, now_ts=float(now_ts))
+    promote_auction_queue(conn, uid, now_ts=float(now_ts), rng=rng)
     return logs
 
 
@@ -1065,11 +1161,12 @@ def enqueue_warehouse_auto_sale(
     user_id: str,
     *,
     now_ts: float | None = None,
+    rng: random.Random | None = None,
 ) -> tuple[int, int, int, str]:
     """잠금되지 않은 창고 작물을 묶음 크기 단위로 분할해 경매 대기열에 일괄 등록하고 빈 슬롯에 자동 출품한다."""
     uid = str(user_id)
     now = now_ts if now_ts is not None else time.time()
-    settle_expired_auctions(conn, uid, now)
+    settle_expired_auctions(conn, uid, now, rng=rng)
     profile = ensure_profile(conn, uid, now)
     locked = set(profile.get("locked_crops", []))
     bundle_cap = auction_bundle_capacity(int(profile["upgrades"].get("bundle_size", 0)))
@@ -1129,7 +1226,7 @@ def enqueue_warehouse_auto_sale(
     for lid in queued_lot_ids:
         conn.execute("DELETE FROM farm_crop_lots WHERE lot_id = ?", (lid,))
 
-    promoted_now = promote_auction_queue(conn, uid, now_ts=now)
+    promoted_now = promote_auction_queue(conn, uid, now_ts=now, rng=rng)
     remaining_q = max(0, total_bundles - promoted_now)
     skip_txt = f" (🔒잠금 {len(skipped_crops)}종 제외)" if skipped_crops else ""
     msg = (
@@ -1185,8 +1282,12 @@ def settle_auction_listing_instant(
     *,
     listing_id: int | None = None,
     now_ts: float | None = None,
+    rng: random.Random | None = None,
 ) -> tuple[bool, str]:
-    """출품 중인 경매 매물 1건을 즉시 유찰 보호가(50~100%)로 정산하고 빈 슬롯에 대기열을 승격한다."""
+    """출품 중인 경매 매물 1건을 즉시 정산하고 빈 슬롯에 대기열을 승격한다.
+
+    고전 NPC 방문이 예정된 매물(신선·시듦)은 즉시 NPC 정가 매입으로 정산된다.
+    """
     uid = str(user_id)
     now = now_ts if now_ts is not None else time.time()
     ensure_profile(conn, uid, now)
@@ -1207,6 +1308,29 @@ def settle_auction_listing_instant(
     qty = int(row["qty"])
     hardy = int(row["avg_hardy"])
     freshness = str(row["freshness"] or "fresh")
+    is_auto_q = bool(row["is_auto_queue"])
+
+    if row["npc_buy_at"] is not None and freshness != "ruined":
+        payout = calc_npc_buyer_payout(cid, qty, freshness)
+        conn.execute(
+            "UPDATE auction_listings SET status = 'npc_bought' WHERE listing_id = ?",
+            (int(row["listing_id"]),),
+        )
+        conn.execute("UPDATE farm_profile SET gold = gold + ? WHERE user_id = ?", (payout, uid))
+        promoted = promote_auction_queue(conn, uid, now_ts=now, rng=rng)
+        msg = _format_npc_purchase_message(
+            int(row["listing_id"]),
+            cid,
+            qty,
+            payout,
+            row["npc_buyer_name"],
+            is_auto_queue=is_auto_q,
+            is_instant=True,
+            promoted=promoted,
+        )
+        add_notification(conn, uid, "npc_sale", msg, created_at=now, push=False)
+        return True, msg
+
     rate = calc_auction_unsold_rate(hardy)
     payout = calc_auction_unsold_payout(cid, qty, hardy, freshness)
     conn.execute(
@@ -1214,7 +1338,7 @@ def settle_auction_listing_instant(
         (int(row["listing_id"]),),
     )
     conn.execute("UPDATE farm_profile SET gold = gold + ? WHERE user_id = ?", (payout, uid))
-    promoted = promote_auction_queue(conn, uid, now_ts=now)
+    promoted = promote_auction_queue(conn, uid, now_ts=now, rng=rng)
     pct = int(round(rate * 100))
     promo_txt = f" · 대기열 {promoted}건 자동 출품" if promoted > 0 else ""
     msg = (
@@ -1453,6 +1577,7 @@ def create_auction_listing(
     *,
     lot_id: int | None = None,
     now_ts: float | None = None,
+    rng: random.Random | None = None,
 ) -> tuple[bool, str]:
     """농작물 묶음을 24시간 경매장에 출품한다."""
     uid = str(seller_id)
@@ -1460,13 +1585,15 @@ def create_auction_listing(
     if qty <= 0 or unit_price <= 0:
         return False, "수량과 단가는 1 이상이어야 합니다."
 
+    settle_expired_auctions(conn, uid, now, rng=rng)
     profile = ensure_profile(conn, uid, now)
     max_slots = auction_slot_capacity(int(profile["upgrades"].get("auction_slots", 0)))
     open_cnt = int(
         conn.execute(
             "SELECT COUNT(*) AS cnt FROM auction_listings "
-            "WHERE seller_id = ? AND status = 'open' AND expires_at > ?",
-            (uid, now),
+            "WHERE seller_id = ? AND status = 'open' AND expires_at > ? "
+            "AND (npc_buy_at IS NULL OR npc_buy_at > ?)",
+            (uid, now, now),
         ).fetchone()["cnt"]
     )
     if open_cnt >= max_slots:
@@ -1490,14 +1617,35 @@ def create_auction_listing(
         avg_q, avg_h = consumed
         freshness = "fresh"
 
+    npc_buy_at, npc_buyer_name = roll_npc_auction_visit(
+        is_auto_queue=False,
+        freshness=freshness,
+        created_at=float(now),
+        duration_seconds=float(AUCTION_DURATION_SECONDS),
+        rng=rng,
+    )
+
     conn.execute(
         """
         INSERT INTO auction_listings
             (seller_id, crop_id, qty, unit_price, avg_quality, avg_hardy,
-             freshness, is_auto_queue, created_at, expires_at, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'open')
+             freshness, is_auto_queue, created_at, expires_at,
+             npc_buy_at, npc_buyer_name, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'open')
         """,
-        (uid, crop_id, qty, unit_price, avg_q, avg_h, freshness, now, now + AUCTION_DURATION_SECONDS),
+        (
+            uid,
+            crop_id,
+            qty,
+            unit_price,
+            avg_q,
+            avg_h,
+            freshness,
+            now,
+            now + AUCTION_DURATION_SECONDS,
+            npc_buy_at,
+            npc_buyer_name,
+        ),
     )
     return (
         True,
@@ -1526,10 +1674,12 @@ def buy_crop_from_auction(
     listings = conn.execute(
         f"""
         SELECT * FROM auction_listings
-        WHERE crop_id = ? AND status = 'open' AND expires_at > ? AND seller_id != ?{ruined_clause}
+        WHERE crop_id = ? AND status = 'open' AND expires_at > ?
+          AND (npc_buy_at IS NULL OR npc_buy_at > ?)
+          AND seller_id != ?{ruined_clause}
         ORDER BY unit_price ASC, listing_id ASC
         """,
-        (crop_id, now, uid),
+        (crop_id, now, now, uid),
     ).fetchall()
 
     bought = 0

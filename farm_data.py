@@ -19,6 +19,8 @@ AUCTION_DURATION_SECONDS = 86400  # 경매장 출품 유지 시간 (24시간)
 NOTIFICATION_LOG_LIMIT = 20       # 플레이어별 최근 알림 로그 최대 보관 개수
 NPC_WAIT_SECONDS = 7200           # 요리사 재료 NPC 정규 조달 대기시간 (2시간)
 NPC_BUY_MARKUP = 1.20         # NPC 작물 구매가: 기본가의 120%
+NPC_AUTO_BUY_CHANCE = 0.20    # 전량 자동판매 출품 시 고전 NPC 정가 매입 확률 (20%)
+NPC_MANUAL_BUY_CHANCE = 0.50  # 수동 경매장 출품 시 고전 NPC 정가 매입 확률 (50%)
 
 STARTING_PLOTS = 2
 BASE_MAX_PLOTS = 100
@@ -82,6 +84,16 @@ class WeatherDef:
     emoji: str
     bonus_category: str       # "short" | "mid" | "long"
     category_label: str
+
+
+CLASSIC_NPC_BUYERS: tuple[str, ...] = (
+    # 동양 고전 주인공
+    "홍길동", "성춘향", "심청", "흥부", "전우치", "별주부",
+    "손오공", "유비", "제갈량", "임충", "가보옥", "히카루 겐지",
+    # 서양 고전 주인공
+    "돈키호테", "장발장", "셜록 홈즈", "로빈슨 크루소", "걸리버", "햄릿",
+    "로미오", "어린 왕자", "에드몽 당테스", "엘리자베스 베넷", "제이 개츠비", "오디세우스",
+)
 
 
 WEATHERS: dict[str, WeatherDef] = {

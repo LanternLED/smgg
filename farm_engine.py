@@ -11,11 +11,14 @@ from farm_data import (
     AUCTION_INSTANT_SECONDS_PER_CHIP,
     BREED_MAX_STAT,
     CHIPS_PER_SECOND,
+    CLASSIC_NPC_BUYERS,
     CROPS,
     FALLOW_MAX_BONUS,
     FALLOW_MAX_HOURS,
     FERTILIZER_YIELD_BONUS,
     MASTERY_BY_CATEGORY,
+    NPC_AUTO_BUY_CHANCE,
+    NPC_MANUAL_BUY_CHANCE,
     SEED_POINTS_AUTO_FRESH,
     SEED_POINTS_MANUAL_FRESH,
     SEED_POINTS_RUINED,
@@ -62,6 +65,24 @@ def calc_auction_instant_chip_cost(remaining_seconds: float) -> int:
     if remaining_seconds <= 0:
         return 0
     return max(1, math.ceil(remaining_seconds / AUCTION_INSTANT_SECONDS_PER_CHIP))
+
+
+def calc_auction_instant_settle_chips(
+    expires_at: float,
+    now_ts: float,
+    *,
+    npc_buy_at: float | None = None,
+) -> tuple[int, int]:
+    """즉시정산 시 실제 소모 칩과 NPC 방문 예정으로 절약된 칩을 반환한다: (필요 칩, 절약 칩)."""
+    full_rem = max(0.0, float(expires_at) - float(now_ts))
+    full_chips = calc_auction_instant_chip_cost(full_rem)
+    if npc_buy_at is not None:
+        eff_end = min(float(expires_at), float(npc_buy_at))
+        eff_rem = max(0.0, eff_end - float(now_ts))
+        eff_chips = calc_auction_instant_chip_cost(eff_rem)
+    else:
+        eff_chips = full_chips
+    return eff_chips, max(0, full_chips - eff_chips)
 
 
 def grade_from_stat(value: int) -> str:
@@ -208,6 +229,46 @@ def calc_auto_sale_duration_seconds(
     """자동 순차 판매 소요 시간(초): 감가 정산 골드 × 1초 (최소 1초, 최대 24시간 상한)."""
     payout = calc_auction_unsold_payout(crop_id, qty, hardy, freshness)
     return min(AUCTION_DURATION_SECONDS, max(1, payout))
+
+
+def calc_npc_buyer_payout(
+    crop_id: str,
+    qty: int,
+    freshness: str = "fresh",
+) -> int:
+    """고전 NPC 정가 매입액: 신선(100%)·시듦(75%) 기준가 × 수량 (망한 작물은 매입 제외)."""
+    if qty <= 0 or freshness == "ruined":
+        return 0
+    return calc_crop_listing_unit_price(crop_id, freshness) * qty
+
+
+def roll_npc_auction_visit(
+    *,
+    is_auto_queue: bool,
+    freshness: str,
+    created_at: float,
+    duration_seconds: float,
+    rng: random.Random | None = None,
+) -> tuple[float | None, str | None]:
+    """출품 시 고전 NPC 정가 매입 이벤트 당첨 여부와 만료 전 랜덤 방문 시각을 추첨한다.
+
+    - 망한 작물(freshness='ruined')은 NPC 매입 대상에서 제외한다.
+    - 자동판매(is_auto_queue=True): 20%, 수동판매(is_auto_queue=False): 50%
+    """
+    if freshness == "ruined" or duration_seconds <= 0 or not CLASSIC_NPC_BUYERS:
+        return None, None
+    chance = NPC_AUTO_BUY_CHANCE if is_auto_queue else NPC_MANUAL_BUY_CHANCE
+    r = rng or random.Random()
+    if r.random() >= chance:
+        return None, None
+
+    npc_name = r.choice(CLASSIC_NPC_BUYERS)
+    dur = float(duration_seconds)
+    if dur <= 2.0:
+        offset = dur * r.uniform(0.2, 0.8)
+    else:
+        offset = min(dur - 1.0, max(1.0, dur * r.uniform(0.05, 0.95)))
+    return float(created_at) + offset, npc_name
 
 
 def calc_effective_grow_seconds(

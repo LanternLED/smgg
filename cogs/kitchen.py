@@ -267,10 +267,12 @@ def _load_kshop_sync(user_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]
             """
             SELECT crop_id, MIN(unit_price) AS min_p
             FROM auction_listings
-            WHERE status = 'open' AND expires_at > ? AND seller_id != ? AND freshness != 'ruined'
+            WHERE status = 'open' AND expires_at > ?
+              AND (npc_buy_at IS NULL OR npc_buy_at > ?)
+              AND seller_id != ? AND freshness != 'ruined'
             GROUP BY crop_id
             """,
-            (now, str(user_id)),
+            (now, now, str(user_id)),
         ).fetchall()
         for r in rows:
             min_prices[str(r["crop_id"])] = int(r["min_p"])
