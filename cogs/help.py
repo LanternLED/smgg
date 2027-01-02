@@ -88,6 +88,11 @@ HELP_CATEGORIES: tuple[HelpCategory, ...] = (
                 description=f"보유 칩으로 시간 구매 ({CHIP_SELL_COST:,}칩 → 1시간, 생략 시 전액)",
             ),
             CommandEntry(
+                usage="리딤 [코드]",
+                aliases=("리딤코드", "쿠폰", "redeem"),
+                description="관리자가 발급한 리딤 코드를 입력해 재화 수령 (코드 생략 시 버튼 입력)",
+            ),
+            CommandEntry(
                 usage="도움",
                 aliases=("도움말", "help"),
                 description="카테고리별 명령어 도움말 열기",
@@ -196,12 +201,27 @@ HELP_CATEGORIES: tuple[HelpCategory, ...] = (
         key="admin",
         label="관리자 전용",
         emoji="🛠️",
-        summary="출석일 시간여행, 필사 작품 내용추가·수정 (관리자 전용)",
+        summary="출석일 시간여행, 필사 작품 관리, 리딤 코드 발급·관리 (관리자 전용)",
         color=0xF39C12,
         entries=(
             CommandEntry(
                 usage="시간여행",
                 description="관리자의 마지막 출석일을 하루 전으로 되돌리고 칩(2,000 + 레벨) 차감",
+            ),
+            CommandEntry(
+                usage="리딤관리",
+                aliases=("리딤목록",),
+                description="나만 보기(Ephemeral) 패널로 리딤 코드 목록 조회·생성 모달·삭제·정리",
+            ),
+            CommandEntry(
+                usage="리딤생성 <코드> <재화> <수량> [유효시간] [개수]",
+                aliases=("쿠폰생성",),
+                description="리딤 코드 즉시 발급 (유효시간·개수 미설정 시 무제한)",
+            ),
+            CommandEntry(
+                usage="리딤삭제 <코드>",
+                aliases=("쿠폰삭제",),
+                description="발급된 리딤 코드 즉시 삭제",
             ),
             CommandEntry(
                 usage="내용추가",

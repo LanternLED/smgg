@@ -11,7 +11,8 @@ from pathlib import Path
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
 # ── 경제 및 시간 상수 ─────────────────────────────────────────────
-AUTO_DELETE_SECONDS = 600     # 메시지 자동 회수 (10분)
+AUTO_DELETE_SECONDS = 600          # 메시지 자동 회수 (10분)
+FARM_AUTO_DELETE_SECONDS = 86400   # 농장 메시지 자동 회수 (24시간)
 CHIPS_PER_SECOND = 1          # 1초 = 1칩 (20분 = 1,200칩, 2시간 = 7,200칩)
 AUCTION_INSTANT_SECONDS_PER_CHIP = 60  # 출품 매물 즉시정산: 60초당 1칩 (24시간 = 1,440칩)
 AUCTION_DURATION_SECONDS = 86400  # 경매장 출품 유지 시간 (24시간)

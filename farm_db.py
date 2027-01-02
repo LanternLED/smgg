@@ -181,6 +181,14 @@ def init_farm_db(db_path: str | None = None) -> None:
                 created_at REAL NOT NULL,
                 pending_push INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS farm_panel_messages (
+                user_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
             """
         )
         # 기존 farm.db 호환 컬럼 보강 (인덱스 생성 전에 반드시 먼저 수행)
@@ -220,6 +228,10 @@ def init_farm_db(db_path: str | None = None) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_auction_queue_seller "
             "ON auction_queue (seller_id, queue_id ASC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_farm_panel_expires "
+            "ON farm_panel_messages (expires_at)"
         )
         conn.commit()
 
@@ -673,7 +685,7 @@ def get_recent_notifications(
 
 
 def has_background_farm_work(conn: sqlite3.Connection, now_ts: float) -> bool:
-    """읽기 전용 빠른 체크: 처리할 수확 완료·만료 경매·대기 푸시가 있을 때만 True."""
+    """읽기 전용 빠른 체크: 처리할 수확 완료·만료 경매·대기 푸시·만료 농장 메시지가 있을 때만 True."""
     if conn.execute(
         "SELECT 1 FROM farm_notifications WHERE pending_push = 1 LIMIT 1"
     ).fetchone():
@@ -689,7 +701,80 @@ def has_background_farm_work(conn: sqlite3.Connection, now_ts: float) -> bool:
         (float(now_ts),),
     ).fetchone():
         return True
+    if conn.execute(
+        "SELECT 1 FROM farm_panel_messages WHERE expires_at <= ? LIMIT 1",
+        (float(now_ts),),
+    ).fetchone():
+        return True
     return False
+
+
+# ── 농장 패널 메시지 생명주기 (유저당 1개 · 24시간 유지 · 재시작 시 정리) ──
+def replace_farm_panel_message(
+    conn: sqlite3.Connection,
+    user_id: str,
+    channel_id: str,
+    message_id: str,
+    created_at: float,
+    expires_at: float,
+) -> tuple[str, str] | None:
+    """유저의 활성 농장 메시지를 갱신하고, 교체된 이전 (channel_id, message_id)를 반환한다."""
+    uid = str(user_id)
+    prev = conn.execute(
+        "SELECT channel_id, message_id FROM farm_panel_messages WHERE user_id = ?",
+        (uid,),
+    ).fetchone()
+    conn.execute(
+        """
+        INSERT INTO farm_panel_messages (user_id, channel_id, message_id, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            channel_id = excluded.channel_id,
+            message_id = excluded.message_id,
+            created_at = excluded.created_at,
+            expires_at = excluded.expires_at
+        """,
+        (uid, str(channel_id), str(message_id), float(created_at), float(expires_at)),
+    )
+    if prev is not None and str(prev["message_id"]) != str(message_id):
+        return str(prev["channel_id"]), str(prev["message_id"])
+    return None
+
+
+def pop_expired_farm_panel_messages(
+    conn: sqlite3.Connection,
+    now_ts: float,
+) -> list[tuple[str, str]]:
+    """유지 시간이 만료된 농장 패널 메시지 목록을 꺼내고 DB에서 삭제한다."""
+    rows = conn.execute(
+        "SELECT user_id, channel_id, message_id FROM farm_panel_messages WHERE expires_at <= ?",
+        (float(now_ts),),
+    ).fetchall()
+    if not rows:
+        return []
+    conn.execute(
+        "DELETE FROM farm_panel_messages WHERE expires_at <= ?",
+        (float(now_ts),),
+    )
+    return [(str(r["channel_id"]), str(r["message_id"])) for r in rows]
+
+
+def pop_farm_panel_messages_before(
+    conn: sqlite3.Connection,
+    before_ts: float,
+) -> list[tuple[str, str]]:
+    """재시작/리로드 이전에 생성된 기존 농장 패널 메시지 목록을 꺼내고 DB에서 삭제한다."""
+    rows = conn.execute(
+        "SELECT user_id, channel_id, message_id FROM farm_panel_messages WHERE created_at < ?",
+        (float(before_ts),),
+    ).fetchall()
+    if not rows:
+        return []
+    conn.execute(
+        "DELETE FROM farm_panel_messages WHERE created_at < ?",
+        (float(before_ts),),
+    )
+    return [(str(r["channel_id"]), str(r["message_id"])) for r in rows]
 
 
 def pop_due_harvest_alarms(

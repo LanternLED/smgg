@@ -17,6 +17,7 @@ from farm_data import (
     BREED_MAX_STAT,
     CROP_ORDER,
     CROPS,
+    FARM_AUTO_DELETE_SECONDS,
     FARM_UPGRADES,
     FERTILIZER_CROP_COST,
     NOTIFICATION_LOG_LIMIT,
@@ -353,7 +354,7 @@ class PlantCropSelect(discord.ui.Select):
 
 class PlantCategoryView(discord.ui.View):
     def __init__(self, user_id: int, category: str = "short", mode: str = "all") -> None:
-        super().__init__(timeout=AUTO_DELETE_SECONDS)
+        super().__init__(timeout=FARM_AUTO_DELETE_SECONDS)
         self.user_id = user_id
         self.category = category
         self.mode = mode
@@ -480,7 +481,7 @@ class BreedActionView(discord.ui.View):
         breeds: dict[str, dict[str, int]],
         multi_attempts: int = 1,
     ) -> None:
-        super().__init__(timeout=AUTO_DELETE_SECONDS)
+        super().__init__(timeout=FARM_AUTO_DELETE_SECONDS)
         self.user_id = user_id
         self.crop_id = crop_id
         self.multi_attempts = 10 if multi_attempts == 10 else 1
@@ -666,7 +667,7 @@ class BreedActionView(discord.ui.View):
 # ── 알림 설정 & 최근 알림 로그 (최대 20건) ───────────────────────
 class FarmAlarmView(discord.ui.View):
     def __init__(self, user_id: int) -> None:
-        super().__init__(timeout=AUTO_DELETE_SECONDS)
+        super().__init__(timeout=FARM_AUTO_DELETE_SECONDS)
         self.user_id = user_id
 
     def build_embed(self, note: str = "") -> discord.Embed:
@@ -795,8 +796,8 @@ class FarmAlarmView(discord.ui.View):
 
 class FarmMainView(discord.ui.View):
     def __init__(self, user_id: int) -> None:
-        # 메시지 자동 회수(10분)와 동일한 timeout으로 설정해 '상호작용 실패' 방지
-        super().__init__(timeout=AUTO_DELETE_SECONDS)
+        # 농장 메시지 유지 시간(24시간)과 동일한 timeout으로 설정해 '상호작용 실패' 방지
+        super().__init__(timeout=FARM_AUTO_DELETE_SECONDS)
         self.user_id = user_id
 
     @discord.ui.button(label="🌱 심기", style=discord.ButtonStyle.success, row=0)
@@ -1727,6 +1728,7 @@ class FarmShopView(discord.ui.View):
 class FarmCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._loaded_at = time.time()
         farm_db.init_farm_db()
 
     async def cog_load(self) -> None:
@@ -1736,29 +1738,48 @@ class FarmCog(commands.Cog):
     async def cog_unload(self) -> None:
         self.check_harvest_alarms.cancel()
 
+    async def _delete_message_silent(self, ch_id: str, msg_id: str) -> None:
+        try:
+            channel = self.bot.get_channel(int(ch_id))
+            if channel is None:
+                channel = await self.bot.fetch_channel(int(ch_id))
+            if not isinstance(channel, discord.abc.Messageable):
+                return
+            if hasattr(channel, "get_partial_message"):
+                await channel.get_partial_message(int(msg_id)).delete()
+            else:
+                msg = await channel.fetch_message(int(msg_id))
+                await msg.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+        except Exception:
+            logger.exception("농장 메시지 정리 실패 (channel_id=%s, message_id=%s)", ch_id, msg_id)
+
     @tasks.loop(seconds=30)
     async def check_harvest_alarms(self) -> None:
-        """30초마다 로컬 SQLite만 경량 조회해 수확 완료·경매 판매/유찰 알림을 처리한다."""
+        """30초마다 로컬 SQLite만 경량 조회해 수확 완료·경매 판매/유찰 알림·만료 농장 메시지를 처리한다."""
         def _pop() -> tuple[
             list[tuple[str, str, dict[str, int]]],
             list[tuple[str, str, list[str]]],
+            list[tuple[str, str]],
         ]:
             now = time.time()
             conn = farm_db.get_farm_conn()
             try:
                 # 처리할 작업이 없으면 쓰기 락 없이 즉시 종료
                 if not farm_db.has_background_farm_work(conn, now):
-                    return [], []
+                    return [], [], []
                 conn.execute("BEGIN IMMEDIATE")
                 harvest_due = farm_db.pop_due_harvest_alarms(conn, now)
                 sale_due = farm_db.pop_due_sale_pushes(conn, now)
+                expired_panels = farm_db.pop_expired_farm_panel_messages(conn, now)
                 conn.commit()
-                return harvest_due, sale_due
+                return harvest_due, sale_due, expired_panels
             finally:
                 conn.close()
 
         try:
-            harvest_list, sale_list = await asyncio.to_thread(_pop)
+            harvest_list, sale_list, expired_panels = await asyncio.to_thread(_pop)
         except Exception:
             logger.exception("농장 백그라운드 알림 조회 중 오류 발생")
             return
@@ -1793,9 +1814,28 @@ class FarmCog(commands.Cog):
                 body += f"\n… 외 {len(messages) - 5}건 (`손목걸고 농장` → 알림·로그)"
             await _send_to_channel(ch_id, f"🔔 <@{uid}> 님의 경매 알림!\n{body}", uid)
 
+        for ch_id, msg_id in expired_panels:
+            await self._delete_message_silent(ch_id, msg_id)
+
     @check_harvest_alarms.before_loop
     async def _wait_ready(self) -> None:
         await self.bot.wait_until_ready()
+
+        def _pop_stale() -> list[tuple[str, str]]:
+            with farm_db.get_farm_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                stale = farm_db.pop_farm_panel_messages_before(conn, self._loaded_at)
+                conn.commit()
+                return stale
+
+        try:
+            stale_panels = await asyncio.to_thread(_pop_stale)
+        except Exception:
+            logger.exception("재시작 후 기존 농장 메시지 목록 조회 실패")
+            return
+
+        for ch_id, msg_id in stale_panels:
+            await self._delete_message_silent(ch_id, msg_id)
 
     @commands.command(name="농장", aliases=["농사"])
     async def farm_cmd(self, ctx: commands.Context) -> None:
@@ -1803,7 +1843,26 @@ class FarmCog(commands.Cog):
         embed = _build_farm_embed(
             ctx.author.display_name, profile, plots, inv, breeds, logs, player_level=player_level
         )
-        await ctx.send(embed=embed, view=FarmMainView(ctx.author.id), delete_after=AUTO_DELETE_SECONDS)
+        sent = await ctx.send(embed=embed, view=FarmMainView(ctx.author.id))
+        now = time.time()
+
+        def _track_panel() -> tuple[str, str] | None:
+            with farm_db.get_farm_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                prev = farm_db.replace_farm_panel_message(
+                    conn,
+                    str(ctx.author.id),
+                    str(sent.channel.id),
+                    str(sent.id),
+                    now,
+                    now + FARM_AUTO_DELETE_SECONDS,
+                )
+                conn.commit()
+                return prev
+
+        prev_ref = await asyncio.to_thread(_track_panel)
+        if prev_ref is not None:
+            await self._delete_message_silent(prev_ref[0], prev_ref[1])
 
     @commands.command(name="농사상점", aliases=["농장상점"])
     async def farm_shop_cmd(self, ctx: commands.Context) -> None:
