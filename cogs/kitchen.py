@@ -102,7 +102,7 @@ def _build_kitchen_embed(
     if note:
         embed.add_field(name="📢 안내", value=note, inline=False)
 
-    embed.set_footer(text="요리 모드에서는 접두사 없이 입력! 예: 감자 솥 당근 솥 밀가루 팬 (10분 뒤 자동 삭제)")
+    embed.set_footer(text="요리 모드: 접두사 없이 입력 (예: 감자 솥 당근 솥 밀가루 팬)")
     return embed
 
 
@@ -133,7 +133,7 @@ class KitchenMainView(discord.ui.View):
             "🔥 **요리 모드 시작!** 이제 `손목걸고` 없이 바로 단어만 입력하세요.\n"
             "• 예시 1: `감자 솥 당근 솥 밀가루 팬` (재료별 도구 지정)\n"
             "• 예시 2: `감자 당근 양배추 솥` (한 도구로 일괄 조리)\n"
-            "• 종료하려면 `탈출` 또는 `종료` 입력 (3분 무응답 시 자동 종료)",
+            "• 종료: `탈출` 또는 `종료`",
             delete_after=AUTO_DELETE_SECONDS,
         )
         if isinstance(interaction.channel, discord.abc.Messageable):
@@ -158,7 +158,7 @@ class KitchenMainView(discord.ui.View):
                         (str(self.user_id),),
                     ).fetchone()
                 )
-                crop_totals = farm_db.get_crop_totals(conn, str(self.user_id))
+                crop_totals = farm_db.get_crop_totals(conn, str(self.user_id), include_ruined=False)
                 dishes_inv = farm_db.get_inventory(conn, str(self.user_id), "dish")
                 conn.commit()
                 return profile, crop_totals, dishes_inv, comm
@@ -200,7 +200,7 @@ class KitchenMainView(discord.ui.View):
                         (total_gold, str(self.user_id)),
                     )
                 profile = farm_db.ensure_profile(conn, str(self.user_id))
-                crop_totals = farm_db.get_crop_totals(conn, str(self.user_id))
+                crop_totals = farm_db.get_crop_totals(conn, str(self.user_id), include_ruined=False)
                 comm_row = conn.execute(
                     "SELECT * FROM kitchen_commissions WHERE user_id = ?",
                     (str(self.user_id),),
@@ -261,13 +261,13 @@ def _load_kshop_sync(user_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]
                 (str(user_id),),
             ).fetchall()
         ]
-        # 경매장 최저가 조회 (본인 매물 제외)
+        # 경매장 최저가 조회 (본인 매물 및 요리 불가 망한 작물 제외)
         min_prices: dict[str, int] = {}
         rows = conn.execute(
             """
             SELECT crop_id, MIN(unit_price) AS min_p
             FROM auction_listings
-            WHERE status = 'open' AND expires_at > ? AND seller_id != ?
+            WHERE status = 'open' AND expires_at > ? AND seller_id != ? AND freshness != 'ruined'
             GROUP BY crop_id
             """,
             (now, str(user_id)),
@@ -329,7 +329,7 @@ def _build_kitchen_shop_embed(
 
     if note:
         embed.add_field(name="📢 안내", value=note, inline=False)
-    embed.set_footer(text="긴급도매: 2시간 분량 칩(7,200칩) + 기본가 120% (10분 뒤 자동 삭제)")
+    embed.set_footer(text="긴급도매: 7,200칩 + 기본가 120%")
     return embed
 
 
@@ -605,7 +605,7 @@ class KitchenCog(commands.Cog):
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 profile, _, logs = farm_db.settle_user_farm(conn, str(ctx.author.id))
-                crop_totals = farm_db.get_crop_totals(conn, str(ctx.author.id))
+                crop_totals = farm_db.get_crop_totals(conn, str(ctx.author.id), include_ruined=False)
                 dishes_inv = farm_db.get_inventory(conn, str(ctx.author.id), "dish")
                 comm_row = conn.execute(
                     "SELECT * FROM kitchen_commissions WHERE user_id = ?",
@@ -712,7 +712,7 @@ class KitchenCog(commands.Cog):
                 return f"🔒 해금되지 않은 도구입니다: {', '.join(sorted(missing_tools))} (`손목걸고 요리상점`에서 해금)"
 
             needed = Counter(cid for cid, _ in steps)
-            inv_map = farm_db.get_crop_totals(conn, uid)
+            inv_map = farm_db.get_crop_totals(conn, uid, include_ruined=False)
             lacking = [
                 f"{CROPS[cid].name}({inv_map.get(cid, 0)}/{cnt})"
                 for cid, cnt in needed.items()
@@ -720,11 +720,11 @@ class KitchenCog(commands.Cog):
             ]
             if lacking:
                 conn.commit()
-                return f"🧺 재료가 부족합니다: {', '.join(lacking)}"
+                return f"🧺 재료가 부족합니다: {', '.join(lacking)} *(망한 작물은 요리 불가)*"
 
             qualities: dict[str, int] = {}
             for cid, cnt in needed.items():
-                res = farm_db.consume_crop_lots(conn, uid, cid, cnt, prefer="best")
+                res = farm_db.consume_crop_lots(conn, uid, cid, cnt, prefer="best", include_ruined=False)
                 qualities[cid] = res[0] if res is not None else 0
 
             comm_row = conn.execute(

@@ -7,6 +7,7 @@ import math
 import random
 
 from farm_data import (
+    AUCTION_DURATION_SECONDS,
     AUCTION_INSTANT_SECONDS_PER_CHIP,
     BREED_MAX_STAT,
     CHIPS_PER_SECOND,
@@ -16,13 +17,14 @@ from farm_data import (
     FERTILIZER_YIELD_BONUS,
     MASTERY_BY_CATEGORY,
     SEED_POINTS_AUTO_FRESH,
-    SEED_POINTS_FERTILIZER,
     SEED_POINTS_MANUAL_FRESH,
+    SEED_POINTS_RUINED,
     SEED_POINTS_WILTED,
     WEATHER_ORDER,
     WEATHERS,
     WeatherDef,
     auto_harvest_delay_seconds,
+    freshness_price_multiplier,
     greenhouse_yield_bonus,
     weather_match_bonus,
 )
@@ -86,10 +88,10 @@ def calc_seed_points_gain(
     - 수동 신선 수확 (자동 수확 OFF): 5
     - 자동 신선 수확 (또는 자동 수확 ON 상태의 수동 수확): 3
     - 시든 작물 수확: 2
-    - 과숙(비료행): 1
+    - 망한 작물(2차 유예 초과): 1
     """
-    if spoil_stage == "fertilizer":
-        return SEED_POINTS_FERTILIZER
+    if spoil_stage in {"ruined", "fertilizer"}:
+        return SEED_POINTS_RUINED
     if spoil_stage == "wilted":
         return SEED_POINTS_WILTED
     return SEED_POINTS_AUTO_FRESH if (is_auto or auto_harvest_active) else SEED_POINTS_MANUAL_FRESH
@@ -157,8 +159,8 @@ def calc_plot_spoil_stage(
     """수확 가능 시점 이후 경과 시간에 따른 신선도 단계.
 
     - 'fresh': 1차 유예 이내 (정상 수확)
-    - 'wilted': 1차 유예 초과 ~ 2차 유예 이내 (시든 작물)
-    - 'fertilizer': 2차 유예 초과 (비료용으로만 회수)
+    - 'wilted': 1차 유예 초과 ~ 2차 유예 이내 (시든 작물 · 기준가 75%)
+    - 'ruined': 2차 유예 초과 (망한 작물 · 기준가 50% · 요리 불가 · 비료 제작 전용)
     """
     overdue = now_ts - ready_at
     if overdue <= 0:
@@ -168,13 +170,44 @@ def calc_plot_spoil_stage(
         return "fresh"
     if overdue <= grace * 2.0:
         return "wilted"
-    return "fertilizer"
+    return "ruined"
 
 
 def calc_auction_unsold_rate(hardy: int) -> float:
-    """24시간 경매장 유찰 시 기준가 보호율: 강인함 0 → 50%, 강인함 100 → 100%."""
+    """경매장 유찰 시 보호율: 강인함 0 → 50%, 강인함 100 → 100%."""
     h = max(0, min(100, int(hardy)))
     return round(0.50 + 0.50 * (h / 100.0), 4)
+
+
+def calc_crop_listing_unit_price(crop_id: str, freshness: str = "fresh") -> int:
+    """신선도를 반영한 작물 기준가(개당): 신선 100% / 시듦 75% / 망함 50%."""
+    mult = freshness_price_multiplier(freshness)
+    return max(1, int(round(CROPS[crop_id].base_price * mult)))
+
+
+def calc_auction_unsold_payout(
+    crop_id: str,
+    qty: int,
+    hardy: int,
+    freshness: str = "fresh",
+) -> int:
+    """경매 유찰·자동판매 정산액: 기준가 × 신선도 배율(100/75/50%) × 수량 × 강인함 보호율(50~100%)."""
+    if qty <= 0:
+        return 0
+    f_mult = freshness_price_multiplier(freshness)
+    rate = calc_auction_unsold_rate(hardy)
+    return max(1, int(round(CROPS[crop_id].base_price * f_mult * qty * rate)))
+
+
+def calc_auto_sale_duration_seconds(
+    crop_id: str,
+    qty: int,
+    hardy: int,
+    freshness: str = "fresh",
+) -> int:
+    """자동 순차 판매 소요 시간(초): 감가 정산 골드 × 1초 (최소 1초, 최대 24시간 상한)."""
+    payout = calc_auction_unsold_payout(crop_id, qty, hardy, freshness)
+    return min(AUCTION_DURATION_SECONDS, max(1, payout))
 
 
 def calc_effective_grow_seconds(
@@ -238,20 +271,7 @@ def compute_harvest(
         auto_harvest_active=auto_harvest_active,
     )
 
-    # 2차 유예 초과: 작물은 비료용으로만 회수
-    if spoil_stage == "fertilizer":
-        return HarvestOutcome(
-            crop_id=crop_id,
-            qty=0,
-            quality=0,
-            hardy=0,
-            gold_earned=0,
-            upkeep_paid=0,
-            fertilizer_gained=1 + (1 if crop.category == "long" else 0),
-            spoil_stage="fertilizer",
-            special_trait="과숙 → 비료 회수",
-            seed_points_gained=seed_pts,
-        )
+    normalized_spoil = "ruined" if spoil_stage in {"ruined", "fertilizer"} else spoil_stage
 
     yield_mult = 1.0 + (yield_stat / 100.0) * 1.0 + mastery_lv * 0.01
     if fertilized:
@@ -273,9 +293,14 @@ def compute_harvest(
 
     qty = max(1, int(round(crop.base_yield * max(0.3, yield_mult * climate_mult))))
 
-    # 1차 유예 초과: 시든 작물 (수확량 60%, 품질·강인함 절반)
     effective_hardy = hardy
-    if spoil_stage == "wilted":
+    if normalized_spoil == "ruined":
+        # 2차 유예 초과: 망한 작물 (수확량 100% 유지, 맛·강인함 0, 요리 불가, 판매 50% / 비료 제작 전용)
+        quality = 0
+        effective_hardy = 0
+        special_trait = "망한 작물"
+    elif normalized_spoil == "wilted":
+        # 1차 유예 초과: 시든 작물 (수확량 60%, 품질·강인함 절반, 기준가 75%)
         qty = max(1, int(round(qty * 0.60)))
         quality = max(1, quality // 2)
         effective_hardy = hardy // 2
@@ -286,7 +311,8 @@ def compute_harvest(
         base_rate = 0.75 + auto_del_lv * 0.02
         streak_bonus = min(0.15, max(0, auto_delivery_streak) * 0.01)
         quality_mult = 1.0 + (quality / 100.0) * 0.35
-        unit_price = crop.base_price * (base_rate + streak_bonus) * quality_mult
+        fresh_mult = freshness_price_multiplier(normalized_spoil)
+        unit_price = crop.base_price * fresh_mult * (base_rate + streak_bonus) * quality_mult
         gold_earned = max(1, int(round(qty * unit_price)))
 
     return HarvestOutcome(
@@ -297,7 +323,7 @@ def compute_harvest(
         gold_earned=gold_earned,
         upkeep_paid=0,
         fertilizer_gained=0,
-        spoil_stage=spoil_stage,
+        spoil_stage=normalized_spoil,
         special_trait=special_trait,
         seed_points_gained=seed_pts,
     )
@@ -306,7 +332,8 @@ def compute_harvest(
 @dataclass
 class AutoSettleSummary:
     cycles_completed: int
-    crops_harvested: dict[tuple[str, str], tuple[int, int, int]]  # (crop_id, freshness) -> (qty, avg_quality, avg_hardy)
+    # (crop_id, freshness) -> (qty, avg_quality, avg_hardy)
+    crops_harvested: dict[tuple[str, str], tuple[int, int, int]]
     gold_delta: int
     fertilizer_gained: int
     new_planted_at: float | None
@@ -334,7 +361,7 @@ def settle_plot_auto(
     max_cycles: int = 24,
 ) -> AutoSettleSummary:
     """타임스탬프 기반으로 자동 수확·재파종 사이클을 지연 정산한다."""
-    auto_lv = max(0, min(20, int(upgrades.get("auto_harvester", 0))))
+    auto_lv = max(0, min(100, int(upgrades.get("auto_harvester", 0))))
     if not auto_harvest_enabled or auto_lv == 0 or crop_id is None or ready_at is None:
         return AutoSettleSummary(0, {}, 0, 0, planted_at, ready_at, crop_id, None, 0.0, climate_mode, 0)
 
@@ -385,7 +412,8 @@ def settle_plot_auto(
         fert_gain += outcome.fertilizer_gained
         seed_pts_total += outcome.seed_points_gained
         if auto_del_lv == 0 and outcome.qty > 0:
-            fresh_key = "wilted" if spoil == "wilted" else "fresh"
+            stage = outcome.spoil_stage
+            fresh_key = stage if stage in {"fresh", "wilted", "ruined"} else "fresh"
             bucket = lot_sums.setdefault(fresh_key, [0, 0, 0])
             bucket[0] += outcome.qty
             bucket[1] += outcome.quality * outcome.qty

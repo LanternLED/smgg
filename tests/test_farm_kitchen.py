@@ -19,18 +19,25 @@ from farm_data import (
     NPC_WAIT_SECONDS,
     SIGNATURE_RECIPES,
     WEATHERS,
+    auction_bundle_capacity,
     auction_slot_capacity,
+    auto_harvest_delay_seconds,
+    freshness_price_multiplier,
     greenhouse_yield_bonus,
     land_expand_cost,
+    max_plots_for_level,
     weather_match_bonus,
 )
 from farm_engine import (
     attempt_breed_upgrade,
     calc_auction_instant_chip_cost,
+    calc_auction_unsold_payout,
     calc_auction_unsold_rate,
+    calc_auto_sale_duration_seconds,
     calc_breed_success_rate,
     calc_breed_upgrade_cost,
     calc_chip_speedup_cost,
+    calc_crop_listing_unit_price,
     calc_effective_grow_seconds,
     calc_fallow_bonus,
     calc_hardy_grace_seconds,
@@ -45,9 +52,13 @@ from farm_engine import (
 
 def test_land_expand_cost_formula_and_cap():
     assert MAX_PLOTS == 100
+    assert max_plots_for_level(0) == 100
+    assert max_plots_for_level(35) == 135
+    assert max_plots_for_level(-5) == 100
     assert land_expand_cost(2) == 400
     assert land_expand_cost(10) == 10_000
     assert land_expand_cost(99) == 980_100
+    assert land_expand_cost(100) == 1_000_000
 
 
 def test_upgrade_caps_and_monotonic_costs():
@@ -58,13 +69,28 @@ def test_upgrade_caps_and_monotonic_costs():
     assert FARM_UPGRADES["weather_expert"].max_level == 100
     assert FARM_UPGRADES["greenhouse"].max_level == 100
     assert FARM_UPGRADES["auto_delivery"].max_level == 100
-    assert FARM_UPGRADES["auto_harvester"].max_level == 20
-    assert FARM_UPGRADES["bundle_size"].max_level == 20
+    assert FARM_UPGRADES["auto_harvester"].max_level == 100
+    assert FARM_UPGRADES["bundle_size"].min_level == 3
+    assert FARM_UPGRADES["bundle_size"].max_level == 100
     assert FARM_UPGRADES["auction_slots"].max_level == 20
+
+    assert auto_harvest_delay_seconds(0) == 0
+    assert auto_harvest_delay_seconds(1) == 28800
+    assert auto_harvest_delay_seconds(100) == 60
+    assert auto_harvest_delay_seconds(50) > auto_harvest_delay_seconds(51)
+
+    assert auction_bundle_capacity(0) == 3
+    assert auction_bundle_capacity(3) == 3
+    assert auction_bundle_capacity(4) == 4
+    assert auction_bundle_capacity(100) == 100
+    assert FARM_UPGRADES["bundle_size"].effective_level(0) == 3
+    assert FARM_UPGRADES["bundle_size"].cost_for_next(0) == FARM_UPGRADES["bundle_size"].cost_for_next(3)
+    assert FARM_UPGRADES["bundle_size"].cost_for_next(100) == 0
+
     assert auction_slot_capacity(0) == 2
     assert auction_slot_capacity(20) == 22
     for u in FARM_UPGRADES.values():
-        assert u.cost_for_next(0) < u.cost_for_next(u.max_level - 1)
+        assert u.cost_for_next(u.min_level) < u.cost_for_next(u.max_level - 1)
 
 
 def test_chip_speedup_rate_is_one_chip_per_second():
@@ -95,15 +121,31 @@ def test_hardy_two_stage_spoil_and_auction_protection():
     assert calc_hardy_grace_seconds(600, 0) == 1200.0
     assert calc_hardy_grace_seconds(600, 100) == 3000.0
 
-    # 1차 유예 이내 → fresh, 1차 초과 ~ 2차 이내 → wilted, 2차 초과 → fertilizer
+    # 1차 유예 이내 → fresh, 1차 초과 ~ 2차 이내 → wilted, 2차 초과 → ruined
     assert calc_plot_spoil_stage(600, 1000.0, 2000.0, 0) == "fresh"
     assert calc_plot_spoil_stage(600, 1000.0, 2500.0, 0) == "wilted"
-    assert calc_plot_spoil_stage(600, 1000.0, 4000.0, 0) == "fertilizer"
+    assert calc_plot_spoil_stage(600, 1000.0, 4000.0, 0) == "ruined"
 
-    # 경매장 24시간 유찰 보호율: 0 → 50%, 100 → 100%
+    # 신선도별 기준가 배율: 신선 100% / 시듦 75% / 망함 50%
+    assert freshness_price_multiplier("fresh") == 1.00
+    assert freshness_price_multiplier("wilted") == 0.75
+    assert freshness_price_multiplier("ruined") == 0.50
+    # 감자(기준가 40G): 신선 40G / 시듦 30G / 망함 20G
+    assert calc_crop_listing_unit_price("potato", "fresh") == 40
+    assert calc_crop_listing_unit_price("potato", "wilted") == 30
+    assert calc_crop_listing_unit_price("potato", "ruined") == 20
+
+    # 경매장 유찰 보호율: 0 → 50%, 100 → 100%
     assert calc_auction_unsold_rate(0) == 0.50
     assert calc_auction_unsold_rate(50) == 0.75
     assert calc_auction_unsold_rate(100) == 1.00
+
+    # 유찰 정산가 & 자동판매 소요 시간(골드×1초, 최대 24시간 상한)
+    assert calc_auction_unsold_payout("potato", 2, 100, "fresh") == 80
+    assert calc_auction_unsold_payout("potato", 2, 100, "wilted") == 60
+    assert calc_auction_unsold_payout("potato", 2, 0, "ruined") == 20
+    assert calc_auto_sale_duration_seconds("potato", 2, 100, "fresh") == 80
+    assert calc_auto_sale_duration_seconds("apple", 2000, 100, "fresh") == AUCTION_DURATION_SECONDS
 
 
 def test_fallow_bonus_manual_vs_auto_ratio():
@@ -120,8 +162,8 @@ def test_seed_points_and_breed_upgrade_mechanics():
     assert calc_seed_points_gain(is_auto=True, spoil_stage="fresh", auto_harvest_active=True) == 3
     assert calc_seed_points_gain(is_auto=False, spoil_stage="wilted", auto_harvest_active=True) == 2
     assert calc_seed_points_gain(is_auto=True, spoil_stage="wilted", auto_harvest_active=True) == 2
-    assert calc_seed_points_gain(is_auto=False, spoil_stage="fertilizer", auto_harvest_active=True) == 1
-    assert calc_seed_points_gain(is_auto=True, spoil_stage="fertilizer", auto_harvest_active=True) == 1
+    assert calc_seed_points_gain(is_auto=False, spoil_stage="ruined", auto_harvest_active=True) == 1
+    assert calc_seed_points_gain(is_auto=True, spoil_stage="ruined", auto_harvest_active=True) == 1
 
     # 필요 포인트 N+1, 100 만렙 시 0
     assert calc_breed_upgrade_cost(0) == 1
@@ -203,7 +245,7 @@ def test_speed_stat_reduces_grow_time_and_spoil_grace():
 
 
 def test_auto_settle_replants_and_respects_toggle():
-    upgrades = {"auto_harvester": 20, "greenhouse": 50, "auto_delivery": 10}
+    upgrades = {"auto_harvester": 100, "greenhouse": 50, "auto_delivery": 10}
     # OFF 상태면 자동 정산 미실행
     off_summary = settle_plot_auto(
         crop_id="herb",
@@ -332,7 +374,7 @@ def test_compute_harvest_spoil_stages():
     assert out_wilted.quality == 30
     assert out_wilted.seed_points_gained == 2
 
-    out_fert = compute_harvest(
+    out_ruined = compute_harvest(
         "herb",
         breed_stats={"taste": 60, "hardy": 60, "yield_stat": 50, "speed_stat": 0},
         upgrades={},
@@ -340,11 +382,24 @@ def test_compute_harvest_spoil_stages():
         fertilized=False,
         fallow_bonus=0.0,
         is_auto=False,
-        spoil_stage="fertilizer",
+        spoil_stage="ruined",
     )
-    assert out_fert.qty == 0
-    assert out_fert.fertilizer_gained >= 1
-    assert out_fert.seed_points_gained == 1
+    out_fresh = compute_harvest(
+        "herb",
+        breed_stats={"taste": 60, "hardy": 60, "yield_stat": 50, "speed_stat": 0},
+        upgrades={},
+        climate_mode="none",
+        fertilized=False,
+        fallow_bonus=0.0,
+        is_auto=False,
+        spoil_stage="fresh",
+    )
+    assert out_ruined.spoil_stage == "ruined"
+    assert out_ruined.qty == out_fresh.qty
+    assert out_ruined.quality == 0
+    assert out_ruined.hardy == 0
+    assert out_ruined.fertilizer_gained == 0
+    assert out_ruined.seed_points_gained == 1
 
 
 def test_planting_locks_climate_mode_in_db(tmp_path):
@@ -363,7 +418,8 @@ def test_planting_locks_climate_mode_in_db(tmp_path):
         assert n1 == 1
         # 비닐하우스 구매 & ON 후 2번 칸에 허브 심기 -> greenhouse 고정
         conn.execute(
-            "UPDATE farm_profile SET upgrades_json = '{\"greenhouse\": 40}', greenhouse_enabled = 1 WHERE user_id = 'u1'"
+            "UPDATE farm_profile SET upgrades_json = '{\"greenhouse\": 40}', "
+            "greenhouse_enabled = 1 WHERE user_id = 'u1'"
         )
         n2, _ = farm_db.plant_crops_batch(conn, "u1", "herb", 1, now_ts=1000.0, today=sunny_day)
         assert n2 == 1
@@ -375,47 +431,131 @@ def test_planting_locks_climate_mode_in_db(tmp_path):
         conn.commit()
 
 
-def test_auction_slot_cap_and_instant_sell(tmp_path):
-    db_file = str(tmp_path / "test_slots_instant.db")
+def test_auction_slot_cap_and_auto_sequential_queue(tmp_path):
+    db_file = str(tmp_path / "test_slots_queue.db")
     farm_db.init_farm_db(db_file)
     now = 1_700_000_000.0
 
     with farm_db.get_farm_conn(db_file) as conn:
         farm_db.ensure_profile(conn, "u1", now_ts=now)
+        farm_db.ensure_profile(conn, "buyer1", now_ts=now)
+        conn.execute("UPDATE farm_profile SET gold = 5000 WHERE user_id = 'buyer1'")
+
+        # 묶음 기본 Lv.3(3개), 슬롯 기본 2건
         farm_db.add_crop_lot(conn, "u1", "herb", 10, taste=20, hardy=100, freshness="fresh")
-
-        # 기본 슬롯 2건까지 출품 가능, 3번째는 차단
-        ok1, _ = farm_db.create_auction_listing(conn, "u1", "herb", 2, 10, now_ts=now)
-        ok2, _ = farm_db.create_auction_listing(conn, "u1", "herb", 2, 10, now_ts=now)
-        ok3, msg3 = farm_db.create_auction_listing(conn, "u1", "herb", 2, 10, now_ts=now)
-        assert ok1 is True and ok2 is True and ok3 is False
-        assert "2/2" in msg3
-
-        # 경매 슬롯 확장 Lv.1 적용 시 3번째 출품 가능
-        conn.execute("UPDATE farm_profile SET upgrades_json = '{\"auction_slots\": 1}' WHERE user_id = 'u1'")
-        ok3_after, _ = farm_db.create_auction_listing(conn, "u1", "herb", 2, 10, now_ts=now)
-        assert ok3_after is True
-
-        # 출품 매물 1건 즉시 정산 (hardy 100 -> 100% 보호 = 2개 * 6G = 12G)
-        ok_inst, _ = farm_db.settle_auction_listing_instant(conn, "u1", now_ts=now + 5)
-        assert ok_inst is True
-        prof = farm_db.ensure_profile(conn, "u1")
-        assert prof["gold"] == 112
-
-        # 남은 창고 작물 4개(herb) + 잠금 작물 5개(potato) 중 잠금 제외하고 herb만 즉시 판매
         farm_db.add_crop_lot(conn, "u1", "potato", 5, taste=30, hardy=100, freshness="fresh")
         farm_db.set_locked_crops(conn, "u1", ["potato"])
-        qty, gold_earned, msg = farm_db.sell_all_crops_instant(conn, "u1", now_ts=now + 10)
-        assert qty == 4 and gold_earned == 24
-        assert "잠금" in msg
-        prof = farm_db.ensure_profile(conn, "u1")
-        assert prof["gold"] == 136
-        # potato 5개는 그대로 보존되고 herb만 비워짐
-        assert farm_db.get_crop_totals(conn, "u1") == {"potato": 5}
 
-        # 전부 잠금 상태면 0개 판매
-        qty2, gold2, _ = farm_db.sell_all_crops_instant(conn, "u1", now_ts=now + 15)
-        assert qty2 == 0 and gold2 == 0
+        # 전량 자동판매 등록: 잠금된 potato 제외, herb 10개 -> 3/3/3/1 (4묶음) 분할
+        # 빈 슬롯 2건에 즉시 출품되고 나머지 2묶음은 대기열 유지
+        qty, bundles, promoted, msg = farm_db.enqueue_warehouse_auto_sale(conn, "u1", now_ts=now)
+        assert qty == 10 and bundles == 4 and promoted == 2
+        assert "잠금" in msg
+        assert farm_db.get_crop_totals(conn, "u1") == {"potato": 5}
+        assert len(farm_db.get_auction_queue(conn, "u1")) == 2
+
+        open_rows = conn.execute(
+            "SELECT * FROM auction_listings WHERE seller_id = 'u1' AND status = 'open' ORDER BY listing_id"
+        ).fetchall()
+        assert len(open_rows) == 2
+        # 기준가 100%(6G) 등록, 소요시간 = 감가 골드(3*6*100%=18G) × 1초 = 18초
+        assert open_rows[0]["unit_price"] == 6
+        assert int(open_rows[0]["expires_at"] - now) == 18
+
+        # 다른 유저(buyer1)가 3개 구매하면 기준가 전액(18G) 정산 + 빈 슬롯에 대기열 1건 자동 승격!
+        bought, spent, _ = farm_db.buy_crop_from_auction(conn, "buyer1", "herb", 3, now_ts=now + 5)
+        assert bought == 3 and spent == 18
+        assert len(farm_db.get_auction_queue(conn, "u1")) == 1
+        assert farm_db.ensure_profile(conn, "u1")["gold"] == 118
+
+        # 칩 즉시정산 시에도 빈 슬롯에 남은 마지막 대기열(1개) 자동 승격!
+        ok_inst, _ = farm_db.settle_auction_listing_instant(conn, "u1", now_ts=now + 6)
+        assert ok_inst is True
+        assert len(farm_db.get_auction_queue(conn, "u1")) == 0
+        assert farm_db.ensure_profile(conn, "u1")["gold"] == 136
+
+        # 남은 2건(3개=18초, 1개=6초)이 시간 경과로 모두 자동 정산됨 (+18G + 6G = +24G -> 160G)
+        prof, _, logs = farm_db.settle_user_farm(conn, "u1", now_ts=now + 100)
+        assert prof["gold"] == 160
+        assert len(logs) == 2
+
+        # 대기열 취소 테스트: potato 잠금 해제 후 묶음 3개 기준 5개 -> 3개 출품 + 2개 대기
+        farm_db.set_locked_crops(conn, "u1", [])
+        # 슬롯 2건을 먼저 채워두기 위해 potato 10개 추가
+        farm_db.add_crop_lot(conn, "u1", "potato", 5, taste=30, hardy=100, freshness="fresh")
+        q2, b2, p2, _ = farm_db.enqueue_warehouse_auto_sale(conn, "u1", now_ts=now + 200)
+        assert q2 == 10 and b2 == 4 and p2 == 2
+        assert len(farm_db.get_auction_queue(conn, "u1")) == 2
+
+        c_bundles, c_qty, _ = farm_db.cancel_auction_queue(conn, "u1", now_ts=now + 205)
+        assert c_bundles == 2 and c_qty == 4
+        assert len(farm_db.get_auction_queue(conn, "u1")) == 0
+        assert farm_db.get_crop_totals(conn, "u1") == {"potato": 4}
+        conn.commit()
+
+
+def test_ruined_crops_fertilizer_only_and_cooking_exclusion(tmp_path):
+    db_file = str(tmp_path / "test_ruined.db")
+    farm_db.init_farm_db(db_file)
+    now = 1_700_000_000.0
+
+    with farm_db.get_farm_conn(db_file) as conn:
+        farm_db.ensure_profile(conn, "u1", now_ts=now)
+        farm_db.ensure_profile(conn, "chef", now_ts=now)
+
+        # 신선·시든 작물만 있으면 비료 제작 불가
+        farm_db.add_crop_lot(conn, "u1", "herb", 5, taste=10, hardy=10, freshness="fresh")
+        farm_db.add_crop_lot(conn, "u1", "herb", 5, taste=5, hardy=5, freshness="wilted")
+        ok_no, _ = farm_db.craft_fertilizer_from_ruined(conn, "u1")
+        assert ok_no is False
+
+        # 망한 작물 4개 추가 -> 3개만 소모해 비료 1개 제작, 1개 남음
+        farm_db.add_crop_lot(conn, "u1", "potato", 4, taste=0, hardy=0, freshness="ruined")
+        assert farm_db.get_crop_totals(conn, "u1", include_ruined=True)["potato"] == 4
+        assert "potato" not in farm_db.get_crop_totals(conn, "u1", include_ruined=False)
+        assert farm_db.consume_crop_lots(conn, "u1", "potato", 1, include_ruined=False) is None
+
+        ok_yes, _ = farm_db.craft_fertilizer_from_ruined(conn, "u1")
+        assert ok_yes is True
+        assert farm_db.ensure_profile(conn, "u1")["fertilizer"] == 1
+        assert farm_db.get_crop_totals(conn, "u1", include_ruined=True)["potato"] == 1
+
+        # 망한 potato 1개 자동판매 출품 시: 기준가 50%(20G) 등록, 유찰 정산은 강인함 0(50%) = 10G, 소요 10초
+        # 그리고 요리상점 경매 구매(allow_ruined=False)에서는 매칭되지 않음
+        farm_db.set_locked_crops(conn, "u1", ["herb"])
+        farm_db.enqueue_warehouse_auto_sale(conn, "u1", now_ts=now)
+        bought, _, _ = farm_db.buy_crop_from_auction(conn, "chef", "potato", 1, now_ts=now + 1)
+        assert bought == 0
+
+        # 10초 경과 시 자동판매 정산 +10G
+        prof, _, _ = farm_db.settle_user_farm(conn, "u1", now_ts=now + 15)
+        assert prof["gold"] == 110
+        conn.commit()
+
+
+def test_auto_queue_multi_wave_chronological_settlement(tmp_path):
+    db_file = str(tmp_path / "test_multi_wave.db")
+    farm_db.init_farm_db(db_file)
+    now = 1_700_000_000.0
+
+    with farm_db.get_farm_conn(db_file) as conn:
+        farm_db.ensure_profile(conn, "u1", now_ts=now)
+        # 기본 슬롯 2건, 묶음 3개 -> herb 12개는 4묶음(각 3개, hardy=100 -> 18G, 18초)
+        # 웨이브 1(2건): now ~ now+18, 웨이브 2(2건): now+18 ~ now+36
+        farm_db.add_crop_lot(conn, "u1", "herb", 12, taste=0, hardy=100, freshness="fresh")
+        qty, bundles, promoted, _ = farm_db.enqueue_warehouse_auto_sale(conn, "u1", now_ts=now)
+        assert qty == 12 and bundles == 4 and promoted == 2
+
+        # 20초 경과: 웨이브 1(2건) 정산(+36G)되고 웨이브 2(2건)는 now+18에 승격되어 now+36까지 진행 중
+        prof1, _, logs1 = farm_db.settle_user_farm(conn, "u1", now_ts=now + 20)
+        assert prof1["gold"] == 136
+        assert len(logs1) == 2
+        assert len(farm_db.get_auction_queue(conn, "u1")) == 0
+
+        # 40초 경과: 웨이브 2(2건)도 마저 정산(+36G -> 172G)
+        prof2, _, logs2 = farm_db.settle_user_farm(conn, "u1", now_ts=now + 40)
+        assert prof2["gold"] == 172
+        assert len(logs2) == 2
         conn.commit()
 
 

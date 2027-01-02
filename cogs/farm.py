@@ -19,22 +19,24 @@ from farm_data import (
     CROPS,
     FARM_UPGRADES,
     FERTILIZER_CROP_COST,
-    MAX_PLOTS,
     NOTIFICATION_LOG_LIMIT,
     auction_bundle_capacity,
     auction_slot_capacity,
     format_duration,
     greenhouse_yield_bonus,
     land_expand_cost,
+    max_plots_for_level,
     weather_match_bonus,
 )
 from farm_engine import (
     attempt_breed_upgrade,
     calc_auction_instant_chip_cost,
+    calc_auction_unsold_payout,
     calc_auction_unsold_rate,
     calc_breed_success_rate,
     calc_breed_upgrade_cost,
     calc_chip_speedup_cost,
+    calc_crop_listing_unit_price,
     calc_effective_grow_seconds,
     calc_fallow_bonus,
     calc_hardy_grace_seconds,
@@ -56,6 +58,54 @@ def _deduct_chips_strict(user_scores: dict[str, Any], cost: int) -> bool:
     return True
 
 
+_UPGRADE_SHORT_INFO: dict[str, tuple[str, str]] = {
+    "short_mastery": ("단기 숙련", ""),
+    "mid_mastery": ("중기 숙련", ""),
+    "long_mastery": ("장기 숙련", ""),
+    "breed_boost": ("개량 숙련", "실패 -0.5%"),
+    "weather_expert": ("날씨 강화", "보너스 +0.8%"),
+    "auto_harvester": ("자동 수확", "방치 재파종"),
+    "greenhouse": ("비닐하우스", "전작물 +0.5%"),
+    "auto_delivery": ("자동 납품", "보장가 +2%"),
+    "bundle_size": ("경매 묶음", "묶음 +1개"),
+    "auction_slots": ("경매 슬롯", "슬롯 +1건"),
+}
+
+_FRESHNESS_ICONS: dict[str, str] = {
+    "fresh": "✨",
+    "wilted": "🥀",
+    "ruined": "🦠",
+}
+
+
+def _get_player_level_sync(user_id: int) -> int:
+    try:
+        scores = utils.load_scores(str(user_id))
+        return max(0, int(scores.get("level", 0)))
+    except Exception:
+        logger.exception("플레이어 레벨 조회 실패 (user_id=%s)", user_id)
+        return 0
+
+
+def _add_feedback_field(
+    embed: discord.Embed,
+    messages: list[str] | str | None,
+    title: str = "💬 실행 결과",
+) -> None:
+    """설명·상태 영역과 시각적으로 완전히 구분되는 피드백 블록을 추가한다."""
+    if not messages:
+        return
+    if isinstance(messages, str):
+        lines = [line.strip() for line in messages.splitlines() if line.strip()]
+    else:
+        lines = [line.strip() for line in messages if line and line.strip()]
+    if not lines:
+        return
+    quoted = "\n".join(f"> {line}" for line in lines[-5:])
+    value = f"**{title}**\n{quoted}"
+    embed.add_field(name="━━━━━━━━━━━━━━", value=value[:1020], inline=False)
+
+
 def _build_farm_embed(
     user_name: str,
     profile: dict[str, Any],
@@ -63,10 +113,13 @@ def _build_farm_embed(
     crops_inv: list[dict[str, Any]],
     breeds: dict[str, dict[str, int]],
     logs: list[str] | None = None,
+    *,
+    player_level: int = 0,
 ) -> discord.Embed:
     now = time.time()
     today = date.today()
     weather = get_daily_weather(today)
+    max_plots = max_plots_for_level(player_level)
     upgrades = profile["upgrades"]
     gh_lv = int(upgrades.get("greenhouse", 0))
     auto_lv = int(upgrades.get("auto_harvester", 0))
@@ -74,35 +127,35 @@ def _build_farm_embed(
     h_alarm = bool(profile.get("alarm_enabled"))
     s_alarm = bool(profile.get("sale_alarm_enabled"))
     if h_alarm and s_alarm:
-        alarm_str = "🔔 수확·판매"
+        alarm_str = "🔔 **수확·판매**"
     elif h_alarm:
-        alarm_str = "🔔 수확"
+        alarm_str = "🔔 **수확**"
     elif s_alarm:
-        alarm_str = "🔔 판매"
+        alarm_str = "🔔 **판매**"
     else:
-        alarm_str = "🔕 OFF"
+        alarm_str = "🔕 **알람 OFF**"
 
     w_bonus_pct = weather_match_bonus(weather_lv) * 100.0
     gh_bonus_pct = greenhouse_yield_bonus(gh_lv) * 100.0
     if auto_lv <= 0:
         auto_str = "미보유"
     elif profile.get("auto_harvest_enabled", 1):
-        auto_str = f"🟢 ON (Lv.{auto_lv} · 3P고정)"
+        auto_str = f"🟢 Lv.{auto_lv}"
     else:
         auto_str = f"⚪ OFF (Lv.{auto_lv})"
 
     if gh_lv <= 0:
         gh_str = "미보유"
     elif profile.get("greenhouse_enabled", 0):
-        gh_str = f"🟢 ON (+{gh_bonus_pct:g}%)"
+        gh_str = f"🟢 +{gh_bonus_pct:g}%"
     else:
-        gh_str = f"⚪ OFF (+{gh_bonus_pct:g}%)"
+        gh_str = "⚪ OFF"
 
     embed = discord.Embed(title=f"🌾 {user_name}님의 농장", color=discord.Color.green())
     embed.description = (
-        f"🪙 **골드:** `{profile['gold']:,}G` · 🧪 **비료:** `{profile['fertilizer']}개` · **알람:** `{alarm_str}`\n"
-        f"{weather.emoji} **오늘 날씨:** `{weather.name}` ({weather.category_label} 작물 심기 수확량 `+{w_bonus_pct:g}%`)\n"
-        f"🤖 **자동수확:** `{auto_str}` · 🏡 **비닐하우스:** `{gh_str}`"
+        f"🪙 **{profile['gold']:,}G** · 🧪 **비료 {profile['fertilizer']}개** · {alarm_str}\n"
+        f"{weather.emoji} **{weather.name}** *({weather.category_label} 심기 +{w_bonus_pct:g}%)*\n"
+        f"🤖 자동 `{auto_str}` · 🏡 하우스 `{gh_str}`"
     )
 
     empty_count = 0
@@ -111,7 +164,7 @@ def _build_farm_embed(
         lambda: {
             "fresh": 0,
             "wilted": 0,
-            "fert": 0,
+            "ruined": 0,
             "growing": 0,
             "weather_buff": 0,
             "gh_buff": 0,
@@ -147,77 +200,87 @@ def _build_farm_embed(
             elif stage == "wilted":
                 grp["wilted"] += 1
             else:
-                grp["fert"] += 1
+                grp["ruined"] += 1
 
     lines: list[str] = []
     if empty_count > 0:
-        f_txt = f" · 최대 휴작 +{max_fallow_pct}%" if max_fallow_pct > 0 else ""
+        f_txt = f" *(휴작 +{max_fallow_pct}%)*" if max_fallow_pct > 0 else ""
         lines.append(f"🟫 **빈 밭** `{empty_count}칸`{f_txt}")
 
     for cid_s, grp in crop_groups.items():
         crop = CROPS[cid_s]
-        total = grp["fresh"] + grp["wilted"] + grp["fert"] + grp["growing"]
-        parts: list[str] = []
+        total = grp["fresh"] + grp["wilted"] + grp["ruined"] + grp["growing"]
+        buff_badges: list[str] = []
+        if grp["weather_buff"]:
+            buff_badges.append("✨" if grp["weather_buff"] == total else f"✨{grp['weather_buff']}")
+        if grp["gh_buff"]:
+            buff_badges.append("🏡" if grp["gh_buff"] == total else f"🏡{grp['gh_buff']}")
+        buff_txt = f" {' '.join(buff_badges)}" if buff_badges else ""
+
+        status_parts: list[str] = []
         if grp["fresh"]:
-            parts.append(f"✅수확 {grp['fresh']}")
+            status_parts.append("✅ 수확 가능" if grp["fresh"] == total else f"✅ 수확 {grp['fresh']}")
         if grp["wilted"]:
-            parts.append(f"🥀시듦 {grp['wilted']}")
-        if grp["fert"]:
-            parts.append(f"🧪비료행 {grp['fert']}")
+            status_parts.append("🥀 시듦" if grp["wilted"] == total else f"🥀 시듦 {grp['wilted']}")
+        if grp["ruined"]:
+            status_parts.append("🦠 망함" if grp["ruined"] == total else f"🦠 망함 {grp['ruined']}")
         if grp["growing"]:
             ts = int(grp["min_ready_at"])
             # 디스코드 네이티브 타임스탬프로 표시 → 메시지 갱신 없이 클라이언트에서 실시간 카운트다운
-            parts.append(f"⏳성장 {grp['growing']} (<t:{ts}:R>)")
-        if grp["weather_buff"]:
-            parts.append(f"✨날씨 {grp['weather_buff']}")
-        if grp["gh_buff"]:
-            parts.append(f"🏡하우스 {grp['gh_buff']}")
-        lines.append(f"{crop.emoji} **{crop.name}** `{total}칸` — {' · '.join(parts)}")
+            status_parts.append(f"⏳ <t:{ts}:R>" if grp["growing"] == total else f"⏳ {grp['growing']} (<t:{ts}:R>)")
+
+        if len(status_parts) == 1:
+            lines.append(f"{crop.emoji} **{crop.name}** `{total}칸`{buff_txt} · {status_parts[0]}")
+        else:
+            lines.append(f"{crop.emoji} **{crop.name}** `{total}칸`{buff_txt}\n└ {' · '.join(status_parts)}")
 
     embed.add_field(
-        name=f"🌱 밭 현황 ({len(plots)}/{MAX_PLOTS}칸)",
+        name=f"🌱 밭 현황 ({len(plots)}/{max_plots}칸)",
         value="\n".join(lines)[:1020] or "밭 정보가 없습니다.",
         inline=False,
     )
 
     if crops_inv:
         locked_set = set(profile.get("locked_crops", []))
+        total_qty = sum(int(lot["qty"]) for lot in crops_inv if str(lot["crop_id"]) in CROPS)
         lot_lines = []
-        for lot in crops_inv[:10]:
+        for lot in crops_inv[:6]:
             cid = str(lot["crop_id"])
             if cid not in CROPS:
                 continue
-            f_icon = "✨" if lot["freshness"] == "fresh" else "🥀"
+            f_icon = _FRESHNESS_ICONS.get(str(lot["freshness"]), "✨")
             lock_icon = "🔒" if cid in locked_set else ""
-            d_short = str(lot["harvest_date"])[5:]  # MM-DD
+            d_short = str(lot["harvest_date"])[5:].replace("-", "/")
             lot_lines.append(
-                f"{lock_icon}{CROPS[cid].emoji}{CROPS[cid].name}×{lot['qty']} "
-                f"[{f_icon}맛{lot['taste']}·강{lot['hardy']}·{d_short}]"
+                f"{lock_icon}{CROPS[cid].emoji} **{CROPS[cid].name}** `×{lot['qty']}` "
+                f"· {f_icon} 맛{lot['taste']} 강{lot['hardy']} ({d_short})"
             )
-        if len(crops_inv) > 10:
-            lot_lines.append(f"… 외 {len(crops_inv) - 10}개 로트")
+        if len(crops_inv) > 6:
+            lot_lines.append(f"*… 외 {len(crops_inv) - 6}개 로트*")
+        inv_title = f"🧺 수확 창고 (총 {total_qty:,}개)"
         inv_text = "\n".join(lot_lines)
     else:
+        inv_title = "🧺 수확 창고"
         inv_text = "보유한 작물이 없습니다."
-    embed.add_field(name="🧺 수확 창고", value=inv_text[:1000], inline=False)
+    embed.add_field(name=inv_title, value=inv_text[:1000], inline=False)
 
-    if logs:
-        embed.add_field(name="📋 최근 정산", value="\n".join(logs[-5:])[:1000], inline=False)
+    _add_feedback_field(embed, logs, title="💬 최근 결과")
 
-    embed.set_footer(text="상점·경매장 출품: 손목걸고 농사상점 | 요리: 손목걸고 주방 (10분 뒤 자동 삭제)")
+    embed.set_footer(text="상점: 농사상점(농장상점) · 요리: 주방")
     return embed
 
 
 def _load_farm_state_sync(
     user_id: int,
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]], list[str]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]], list[str], int]:
+    player_level = _get_player_level_sync(user_id)
     with farm_db.get_farm_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         profile, plots, logs = farm_db.settle_user_farm(conn, str(user_id))
         inv = farm_db.get_inventory(conn, str(user_id), "crop")
         breeds = {cid: farm_db.get_breed_stats(conn, str(user_id), cid) for cid in CROP_ORDER}
         conn.commit()
-        return profile, plots, inv, breeds, logs
+        return profile, plots, inv, breeds, logs, player_level
 
 
 # ── 심기 View (일괄 / 절반 / 1칸 + 단기/중기/장기 탭) ────────────────
@@ -258,8 +321,9 @@ class PlantCropSelect(discord.ui.Select):
         crop_id = self.values[0]
 
         def _do_plant() -> tuple[
-            str, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]]
+            str, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]], int
         ]:
+            player_level = _get_player_level_sync(self.user_id)
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 profile, plots, _ = farm_db.settle_user_farm(conn, str(self.user_id))
@@ -278,10 +342,12 @@ class PlantCropSelect(discord.ui.Select):
                 inv = farm_db.get_inventory(conn, str(self.user_id), "crop")
                 breeds = {cid: farm_db.get_breed_stats(conn, str(self.user_id), cid) for cid in CROP_ORDER}
                 conn.commit()
-                return msg, profile, plots, inv, breeds
+                return msg, profile, plots, inv, breeds, player_level
 
-        msg, profile, plots, inv, breeds = await asyncio.to_thread(_do_plant)
-        embed = _build_farm_embed(interaction.user.display_name, profile, plots, inv, breeds, [msg])
+        msg, profile, plots, inv, breeds, player_level = await asyncio.to_thread(_do_plant)
+        embed = _build_farm_embed(
+            interaction.user.display_name, profile, plots, inv, breeds, [msg], player_level=player_level
+        )
         await interaction.response.edit_message(embed=embed, view=FarmMainView(self.user_id))
 
 
@@ -292,6 +358,24 @@ class PlantCategoryView(discord.ui.View):
         self.category = category
         self.mode = mode
         self.add_item(PlantCropSelect(user_id, category, mode))
+        self.mode_all_btn.style = (
+            discord.ButtonStyle.success if mode == "all" else discord.ButtonStyle.secondary
+        )
+        self.mode_half_btn.style = (
+            discord.ButtonStyle.success if mode == "half" else discord.ButtonStyle.secondary
+        )
+        self.mode_one_btn.style = (
+            discord.ButtonStyle.success if mode == "one" else discord.ButtonStyle.secondary
+        )
+        self.short_btn.style = (
+            discord.ButtonStyle.primary if category == "short" else discord.ButtonStyle.secondary
+        )
+        self.mid_btn.style = (
+            discord.ButtonStyle.primary if category == "mid" else discord.ButtonStyle.secondary
+        )
+        self.long_btn.style = (
+            discord.ButtonStyle.primary if category == "long" else discord.ButtonStyle.secondary
+        )
 
     @discord.ui.button(label="일괄 심기", style=discord.ButtonStyle.success, row=1)
     async def mode_all_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
@@ -422,8 +506,8 @@ class BreedActionView(discord.ui.View):
             else:
                 cost = calc_breed_upgrade_cost(v)
                 rate_pct = calc_breed_success_rate(v, boost_lv) * 100.0
-                next_txt = f"필요 `{cost}P` · 성공 `{rate_pct:.1f}%`"
-            return f"{icon} **{label}** `{v}/{BREED_MAX_STAT}` ({grade_from_stat(v)}급) — {next_txt}\n  └ {effect_txt}"
+                next_txt = f"`{cost}P` · `{rate_pct:.1f}%`"
+            return f"{icon} **{label}** `{v}` ({grade_from_stat(v)}급) — {next_txt}\n└ {effect_txt}"
 
         grace_mult = 2.0 + 3.0 * (stats["hardy"] / 100.0)
         unsold_pct = int(round(calc_auction_unsold_rate(stats["hardy"]) * 100))
@@ -433,21 +517,23 @@ class BreedActionView(discord.ui.View):
         yield_pct = stats["yield_stat"]
 
         embed = discord.Embed(
-            title=f"🧬 종자 개량 연구 — {crop.emoji} {crop.name}",
+            title=f"🧬 종자 개량 — {crop.emoji} {crop.name}",
             color=discord.Color.purple(),
         )
         embed.description = (
-            f"🌱 **보유 {crop.name} 종자 포인트:** `{stats['seed_points']:,}P` · 누적 연구: `{stats['attempt_count']:,}회`\n"
-            f"🎯 **종자 개량 숙련:** `Lv.{boost_lv}/100` (실패확률 `-{fail_red_pct:.1f}%` · 농사상점에서 강화)\n"
-            f"⏱️ **예상 성장:** `{format_duration(eff_grow)}` · **1차 시듦 유예:** `{format_duration(eff_grace)}`\n\n"
-            f"{_fmt_stat('taste', '🍽️', '맛', f'요리 가치 +{taste_cook_pct}% · 자동납품 +{taste_auto_pct}%')}\n"
-            f"{_fmt_stat('hardy', '🛡️', '강인함', f'시듦 유예 {grace_mult:.2f}배 · 경매 유찰 보호 {unsold_pct}%')}\n"
-            f"{_fmt_stat('yield_stat', '🌾', '양', f'수확량 +{yield_pct}%')}\n"
-            f"{_fmt_stat('speed_stat', '⚡', '빠른 성장', f'성장시간 -{speed_red_pct:.1f}% (유예도 비례 감소 → 강인함으로 상쇄)')}\n\n"
-            f"💡 강화 실패 시 수치 하락 없이 포인트만 소모됩니다. (1칸당 수동5 / 자동·자동ON 3 / 시듦2 / 비료1P)"
+            f"🌱 **포인트** `{stats['seed_points']:,}P` · 누적 `{stats['attempt_count']:,}회`\n"
+            f"🎯 **개량 숙련** `Lv.{boost_lv}/100` *(실패 -{fail_red_pct:.1f}%)*\n"
+            f"⏱️ **성장** `{format_duration(eff_grow)}` · **유예** `{format_duration(eff_grace)}`"
         )
-        if note:
-            embed.add_field(name="연구 결과", value=note, inline=False)
+        stats_lines = [
+            _fmt_stat("taste", "🍽️", "맛", f"요리 +{taste_cook_pct}% · 납품 +{taste_auto_pct}%"),
+            _fmt_stat("hardy", "🛡️", "강인함", f"유예 {grace_mult:.2f}배 · 경매보호 {unsold_pct}%"),
+            _fmt_stat("yield_stat", "🌾", "양", f"수확량 +{yield_pct}%"),
+            _fmt_stat("speed_stat", "⚡", "빠른 성장", f"성장 -{speed_red_pct:.1f}% (유예 비례 감소)"),
+        ]
+        embed.add_field(name="📊 능력치", value="\n".join(stats_lines), inline=False)
+        _add_feedback_field(embed, note, title="🔬 연구 결과")
+        embed.set_footer(text="실패 시 하락 없음 · 수동 5P / 자동 3P / 시듦 2P / 망함 1P")
         return embed
 
     async def _run_upgrade(
@@ -570,8 +656,10 @@ class BreedActionView(discord.ui.View):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인만 사용할 수 있습니다.", ephemeral=True)
             return
-        profile, plots, inv, breeds, _ = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
-        embed = _build_farm_embed(interaction.user.display_name, profile, plots, inv, breeds)
+        profile, plots, inv, breeds, _, player_level = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
+        embed = _build_farm_embed(
+            interaction.user.display_name, profile, plots, inv, breeds, player_level=player_level
+        )
         await interaction.response.edit_message(embed=embed, view=FarmMainView(self.user_id))
 
 
@@ -591,11 +679,10 @@ class FarmAlarmView(discord.ui.View):
         ch_id = profile.get("alarm_channel_id")
         ch_str = f"<#{ch_id}>" if ch_id else "미지정 (알림 ON 시 현재 채널 자동 지정)"
 
-        embed = discord.Embed(title="🔔 농장 알림 설정 & 최근 로그", color=discord.Color.blurple())
+        embed = discord.Embed(title="🔔 농장 알림 & 로그", color=discord.Color.blurple())
         embed.description = (
-            f"🌱 **수확 완료 알림:** `{h_str}` · 💰 **경매 판매·유찰 알림:** `{s_str}`\n"
-            f"📍 **알림 채널:** {ch_str}\n"
-            f"*(알림을 꺼두셔도 최근 {NOTIFICATION_LOG_LIMIT}건의 로그는 자동 기록됩니다)*"
+            f"🌱 **수확 알림** `{h_str}` · 💰 **판매 알림** `{s_str}`\n"
+            f"📍 **수신 채널** {ch_str}"
         )
 
         if notifs:
@@ -613,12 +700,11 @@ class FarmAlarmView(discord.ui.View):
             log_text = "아직 기록된 알림 로그가 없습니다."
 
         embed.add_field(
-            name=f"📋 최근 알림 로그 (최대 {NOTIFICATION_LOG_LIMIT}건)",
+            name=f"📋 최근 로그 (최대 {NOTIFICATION_LOG_LIMIT}건)",
             value=log_text,
             inline=False,
         )
-        if note:
-            embed.add_field(name="📢 안내", value=note, inline=False)
+        _add_feedback_field(embed, note, title="💬 설정 변경")
         return embed
 
     @discord.ui.button(label="🌱 수확 알림 ON/OFF", style=discord.ButtonStyle.primary, row=0)
@@ -700,8 +786,10 @@ class FarmAlarmView(discord.ui.View):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인만 사용할 수 있습니다.", ephemeral=True)
             return
-        profile, plots, inv, breeds, _ = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
-        embed = _build_farm_embed(interaction.user.display_name, profile, plots, inv, breeds)
+        profile, plots, inv, breeds, _, player_level = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
+        embed = _build_farm_embed(
+            interaction.user.display_name, profile, plots, inv, breeds, player_level=player_level
+        )
         await interaction.response.edit_message(embed=embed, view=FarmMainView(self.user_id))
 
 
@@ -725,10 +813,11 @@ class FarmMainView(discord.ui.View):
             return
 
         def _do_harvest() -> tuple[
-            dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]], list[str]
+            dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]], list[str], int
         ]:
             now = time.time()
             today = date.today()
+            player_level = _get_player_level_sync(self.user_id)
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 profile, plots, logs = farm_db.settle_user_farm(conn, str(self.user_id), now_ts=now, today=today)
@@ -738,8 +827,8 @@ class FarmMainView(discord.ui.View):
                 )
                 fresh_totals: dict[str, int] = defaultdict(int)
                 wilted_totals: dict[str, int] = defaultdict(int)
+                ruined_totals: dict[str, int] = defaultdict(int)
                 seed_pts_totals: dict[str, int] = defaultdict(int)
-                fert_gained = 0
 
                 for p in plots:
                     if p["crop_id"] is None or float(p["ready_at"]) > now:
@@ -760,7 +849,6 @@ class FarmMainView(discord.ui.View):
                         auto_harvest_active=auto_active,
                         spoil_stage=spoil,
                     )
-                    fert_gained += outcome.fertilizer_gained
                     if outcome.seed_points_gained > 0:
                         seed_pts_totals[cid] += outcome.seed_points_gained
                     if outcome.qty > 0:
@@ -771,10 +859,12 @@ class FarmMainView(discord.ui.View):
                             outcome.qty,
                             taste=outcome.quality,
                             hardy=outcome.hardy,
-                            freshness="wilted" if spoil == "wilted" else "fresh",
+                            freshness=outcome.spoil_stage,
                             harvest_date=today.isoformat(),
                         )
-                        if spoil == "wilted":
+                        if outcome.spoil_stage == "ruined":
+                            ruined_totals[cid] += outcome.qty
+                        elif outcome.spoil_stage == "wilted":
                             wilted_totals[cid] += outcome.qty
                         else:
                             fresh_totals[cid] += outcome.qty
@@ -793,35 +883,32 @@ class FarmMainView(discord.ui.View):
                 for cid, pts in seed_pts_totals.items():
                     farm_db.add_seed_points(conn, str(self.user_id), cid, pts)
 
-                if fert_gained > 0:
-                    conn.execute(
-                        "UPDATE farm_profile SET fertilizer = fertilizer + ? WHERE user_id = ?",
-                        (fert_gained, str(self.user_id)),
-                    )
-
                 if fresh_totals:
                     summary = ", ".join(f"{CROPS[c].emoji}{CROPS[c].name}×{q}" for c, q in fresh_totals.items())
                     logs.append(f"✅ 신선 수확: {summary}")
                 if wilted_totals:
                     summary = ", ".join(f"{CROPS[c].emoji}{CROPS[c].name}×{q}" for c, q in wilted_totals.items())
-                    logs.append(f"🥀 시든 작물 수확(1차 유예 초과): {summary}")
-                if fert_gained > 0:
-                    logs.append(f"🧪 과숙 작물(2차 유예 초과) → 만능 비료 +{fert_gained}개 회수!")
+                    logs.append(f"🥀 시든 작물 수확(1차 유예 초과 · 75%가): {summary}")
+                if ruined_totals:
+                    summary = ", ".join(f"{CROPS[c].emoji}{CROPS[c].name}×{q}" for c, q in ruined_totals.items())
+                    logs.append(f"🦠 망한 작물 수확(2차 유예 초과 · 50%가/비료 전용): {summary}")
                 if seed_pts_totals:
                     sp_summary = ", ".join(f"{CROPS[c].emoji}{CROPS[c].name} +{p}P" for c, p in seed_pts_totals.items())
                     auto_note = " (자동수확 ON · 3P 고정)" if auto_active else ""
                     logs.append(f"🌱 종자 포인트 획득{auto_note}: {sp_summary}")
-                if not fresh_totals and not wilted_totals and fert_gained == 0:
+                if not fresh_totals and not wilted_totals and not ruined_totals:
                     logs.append("아직 수확할 수 있는 작물이 없습니다.")
 
                 profile, plots, _ = farm_db.settle_user_farm(conn, str(self.user_id), now_ts=now, today=today)
                 inv = farm_db.get_inventory(conn, str(self.user_id), "crop")
                 breeds = {cid: farm_db.get_breed_stats(conn, str(self.user_id), cid) for cid in CROP_ORDER}
                 conn.commit()
-                return profile, plots, inv, breeds, logs
+                return profile, plots, inv, breeds, logs, player_level
 
-        profile, plots, inv, breeds, logs = await asyncio.to_thread(_do_harvest)
-        embed = _build_farm_embed(interaction.user.display_name, profile, plots, inv, breeds, logs)
+        profile, plots, inv, breeds, logs, player_level = await asyncio.to_thread(_do_harvest)
+        embed = _build_farm_embed(
+            interaction.user.display_name, profile, plots, inv, breeds, logs, player_level=player_level
+        )
         await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="🧪 일괄 비료", style=discord.ButtonStyle.secondary, row=0)
@@ -831,9 +918,10 @@ class FarmMainView(discord.ui.View):
             return
 
         def _do_fert() -> tuple[
-            dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]], list[str]
+            dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]], list[str], int
         ]:
             today = date.today()
+            player_level = _get_player_level_sync(self.user_id)
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 profile, plots, logs = farm_db.settle_user_farm(conn, str(self.user_id), today=today)
@@ -862,10 +950,12 @@ class FarmMainView(discord.ui.View):
                 inv = farm_db.get_inventory(conn, str(self.user_id), "crop")
                 breeds = {cid: farm_db.get_breed_stats(conn, str(self.user_id), cid) for cid in CROP_ORDER}
                 conn.commit()
-                return profile, plots, inv, breeds, logs
+                return profile, plots, inv, breeds, logs, player_level
 
-        profile, plots, inv, breeds, logs = await asyncio.to_thread(_do_fert)
-        embed = _build_farm_embed(interaction.user.display_name, profile, plots, inv, breeds, logs)
+        profile, plots, inv, breeds, logs, player_level = await asyncio.to_thread(_do_fert)
+        embed = _build_farm_embed(
+            interaction.user.display_name, profile, plots, inv, breeds, logs, player_level=player_level
+        )
         await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="🧬 종자 개량", style=discord.ButtonStyle.secondary, row=0)
@@ -878,7 +968,7 @@ class FarmMainView(discord.ui.View):
         embed = await asyncio.to_thread(view.build_embed)
         await interaction.response.edit_message(embed=embed, view=view)
 
-    @discord.ui.button(label="⚡ 칩 가속(1초=1칩)", style=discord.ButtonStyle.danger, row=1)
+    @discord.ui.button(label="⚡ 칩 가속", style=discord.ButtonStyle.danger, row=1)
     async def speedup_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인의 농장만 조작할 수 있습니다.", ephemeral=True)
@@ -921,9 +1011,11 @@ class FarmMainView(discord.ui.View):
                 conn.commit()
 
         await asyncio.to_thread(_finish_slot)
-        profile, plots, inv, breeds, _ = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
+        profile, plots, inv, breeds, _, player_level = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
         log = f"⚡ {slot_idx}번 밭 {CROPS[cid].name} 즉시 성장 완료! (-{cost:,}칩)"
-        embed = _build_farm_embed(interaction.user.display_name, profile, plots, inv, breeds, [log])
+        embed = _build_farm_embed(
+            interaction.user.display_name, profile, plots, inv, breeds, [log], player_level=player_level
+        )
         await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="🔔 알림·로그", style=discord.ButtonStyle.secondary, row=1)
@@ -935,7 +1027,7 @@ class FarmMainView(discord.ui.View):
         embed = await asyncio.to_thread(view.build_embed)
         await interaction.response.edit_message(embed=embed, view=view)
 
-    @discord.ui.button(label="🤖 자동수확 ON/OFF", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🤖 자동수확", style=discord.ButtonStyle.secondary, row=1)
     async def auto_harvest_toggle_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인의 농장만 조작할 수 있습니다.", ephemeral=True)
@@ -964,11 +1056,13 @@ class FarmMainView(discord.ui.View):
         if not ok:
             await interaction.response.send_message(logs[0], ephemeral=True)
             return
-        profile, plots, inv, breeds, _ = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
-        embed = _build_farm_embed(interaction.user.display_name, profile, plots, inv, breeds, logs)
+        profile, plots, inv, breeds, _, player_level = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
+        embed = _build_farm_embed(
+            interaction.user.display_name, profile, plots, inv, breeds, logs, player_level=player_level
+        )
         await interaction.response.edit_message(embed=embed, view=self)
 
-    @discord.ui.button(label="🏡 비닐하우스 ON/OFF", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🏡 비닐하우스", style=discord.ButtonStyle.secondary, row=1)
     async def greenhouse_toggle_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인의 농장만 조작할 수 있습니다.", ephemeral=True)
@@ -997,15 +1091,18 @@ class FarmMainView(discord.ui.View):
         if not ok:
             await interaction.response.send_message(msg, ephemeral=True)
             return
-        profile, plots, inv, breeds, _ = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
-        embed = _build_farm_embed(interaction.user.display_name, profile, plots, inv, breeds, [msg])
+        profile, plots, inv, breeds, _, player_level = await asyncio.to_thread(_load_farm_state_sync, self.user_id)
+        embed = _build_farm_embed(
+            interaction.user.display_name, profile, plots, inv, breeds, [msg], player_level=player_level
+        )
         await interaction.response.edit_message(embed=embed, view=self)
 
 
-# ── 농사상점 + 24시간 경매장 출품 ─────────────────────────────────
+# ── 농사상점 + 24시간 경매장 출품 · 자동 순차 판매 대기열 ─────────
 def _load_shop_state_sync(
     user_id: int,
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str], int]:
+    player_level = _get_player_level_sync(user_id)
     with farm_db.get_farm_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         profile, _, logs = farm_db.settle_user_farm(conn, str(user_id))
@@ -1017,69 +1114,164 @@ def _load_shop_state_sync(
                 (str(user_id),),
             ).fetchall()
         ]
+        queue = farm_db.get_auction_queue(conn, str(user_id))
         conn.commit()
-        return profile, inv, listings, logs
+        return profile, inv, listings, queue, logs, player_level
 
 
 def _build_farm_shop_embed(
     user_name: str,
     profile: dict[str, Any],
     listings: list[dict[str, Any]],
+    queue: list[dict[str, Any]] | None = None,
     note: str = "",
+    *,
+    player_level: int = 0,
 ) -> discord.Embed:
     now = time.time()
+    q_list = queue or []
     plots_n = int(profile["plots_unlocked"])
+    max_plots = max_plots_for_level(player_level)
     bundle_cap = auction_bundle_capacity(int(profile["upgrades"].get("bundle_size", 0)))
     slot_cap = auction_slot_capacity(int(profile["upgrades"].get("auction_slots", 0)))
-    next_land_txt = f"{land_expand_cost(plots_n):,}G" if plots_n < MAX_PLOTS else "MAX"
+    next_land_txt = f"다음 {land_expand_cost(plots_n):,}G" if plots_n < max_plots else "MAX"
+    queue_txt = f" · ⏳ **대기열** `{len(q_list)}건`" if q_list else ""
     locked_ids = [cid for cid in profile.get("locked_crops", []) if cid in CROPS]
     lock_line = (
-        f"\n🔒 **판매 잠금 작물:** {' · '.join(f'{CROPS[c].emoji}{CROPS[c].name}' for c in locked_ids)}"
+        f"\n🔒 **판매잠금** {' · '.join(f'{CROPS[c].emoji}{CROPS[c].name}' for c in locked_ids)}"
         if locked_ids
         else ""
     )
 
-    embed = discord.Embed(title=f"🏪 {user_name}님의 농사상점 & 경매장 출품", color=discord.Color.gold())
+    embed = discord.Embed(title=f"🏪 {user_name}님의 농사상점", color=discord.Color.gold())
     embed.description = (
-        f"🪙 **골드:** `{profile['gold']:,}G` · 🟫 **밭:** `{plots_n}/{MAX_PLOTS}칸` (다음: `{next_land_txt}`)\n"
-        f"📦 **경매 묶음:** 최대 `{bundle_cap}개` · 🏛️ **동시 등록 슬롯:** `{len(listings)}/{slot_cap}건` "
-        f"(24시간 등록 · 즉시 도매/유찰 시 강인함 50~100%){lock_line}"
+        f"🪙 **{profile['gold']:,}G** · 🟫 **밭 {plots_n}/{max_plots}칸** *({next_land_txt})*\n"
+        f"📦 **묶음** `최대 {bundle_cap}개` · 🏛️ **경매** `{len(listings)}/{slot_cap}건`{queue_txt}{lock_line}"
     )
 
-    manual_lines, auto_lines = [], []
-    for uid_key, udef in FARM_UPGRADES.items():
-        lv = int(profile["upgrades"].get(uid_key, 0))
-        nxt = f"{udef.cost_for_next(lv):,}G" if lv < udef.max_level else "MAX"
-        line = f"• **{udef.name}** `Lv.{lv}/{udef.max_level}` (다음: `{nxt}`)\n  └ {udef.summary}"
-        if udef.tree == "manual":
-            manual_lines.append(line)
-        else:
-            auto_lines.append(line)
+    def _fmt_upg(uid_key: str) -> str:
+        udef = FARM_UPGRADES[uid_key]
+        lv = udef.effective_level(int(profile["upgrades"].get(uid_key, 0)))
+        cost_txt = f"`{udef.cost_for_next(lv):,}G`" if lv < udef.max_level else "`MAX`"
+        short_name, short_tag = _UPGRADE_SHORT_INFO.get(uid_key, (udef.name, ""))
+        tag_txt = f" *({short_tag})*" if short_tag else ""
+        return f"• **{short_name}** `Lv.{lv}/{udef.max_level}` — {cost_txt}{tag_txt}"
 
-    embed.add_field(name="✋ 수동 효율 트리", value="\n".join(manual_lines)[:1020], inline=False)
-    embed.add_field(name="🤖 자동화 & 유통 트리", value="\n".join(auto_lines)[:1020], inline=False)
+    manual_lines = [
+        _fmt_upg("short_mastery"),
+        _fmt_upg("mid_mastery"),
+        _fmt_upg("long_mastery"),
+        "  *↳ 숙련 공통: 수확량 +1% · 성장 -0.5%/Lv*",
+        _fmt_upg("breed_boost"),
+        _fmt_upg("weather_expert"),
+    ]
+    auto_lines = [
+        _fmt_upg("auto_harvester"),
+        _fmt_upg("greenhouse"),
+        _fmt_upg("auto_delivery"),
+        _fmt_upg("bundle_size"),
+        _fmt_upg("auction_slots"),
+    ]
+
+    embed.add_field(name="✋ 수동 효율", value="\n".join(manual_lines)[:1020], inline=False)
+    embed.add_field(name="🤖 자동화 · 유통", value="\n".join(auto_lines)[:1020], inline=False)
 
     if listings:
         a_lines = []
-        for row in listings[:8]:
+        for row in listings[:5]:
             cid = str(row["crop_id"])
             qty = int(row["qty"])
             exp_ts = int(row["expires_at"])
             rem = max(0.0, float(row["expires_at"]) - now)
             skip_chips = calc_auction_instant_chip_cost(rem)
-            rate = calc_auction_unsold_rate(int(row["avg_hardy"]))
-            inst_payout = max(1, int(round(CROPS[cid].base_price * qty * rate)))
+            freshness = str(row.get("freshness") or "fresh")
+            f_badge = f"{_FRESHNESS_ICONS[freshness]}" if freshness != "fresh" else ""
+            q_badge = "🔄" if row.get("is_auto_queue") else "🏛️"
+            inst_payout = calc_auction_unsold_payout(cid, qty, int(row["avg_hardy"]), freshness)
             a_lines.append(
-                f"• #{row['listing_id']} {CROPS[cid].emoji}{CROPS[cid].name}×{qty} "
-                f"(개당 `{row['unit_price']}G` · 마감 <t:{exp_ts}:R> · 즉시 `{inst_payout:,}G` / `{skip_chips:,}칩`)"
+                f"{q_badge}**#{row['listing_id']}** {f_badge}{CROPS[cid].emoji} {CROPS[cid].name} `×{qty}` "
+                f"· `{int(row['unit_price']):,}G` (<t:{exp_ts}:R>)\n"
+                f"└ 즉시정산 `{inst_payout:,}G` (`{skip_chips:,}칩`)"
             )
-        if len(listings) > 8:
-            a_lines.append(f"… 외 {len(listings) - 8}건")
-        embed.add_field(name=f"🏛️ 내 경매장 출품 현황 ({len(listings)}/{slot_cap})", value="\n".join(a_lines)[:1020], inline=False)
+        if len(listings) > 5:
+            a_lines.append(f"*… 외 {len(listings) - 5}건*")
+        embed.add_field(
+            name=f"🏛️ 내 경매 출품 ({len(listings)}/{slot_cap}건)",
+            value="\n".join(a_lines)[:1020],
+            inline=False,
+        )
 
-    if note:
-        embed.add_field(name="📢 안내", value=note[:1020], inline=False)
-    embed.set_footer(text="창고 전량 즉시판매: 잠금 제외 강인함 50~100% · 출품 즉시정산: 60초=1칩 (10분 뒤 자동 삭제)")
+    if q_list:
+        total_q_qty = sum(int(q["qty"]) for q in q_list)
+        q_lines = []
+        for q in q_list[:4]:
+            cid = str(q["crop_id"])
+            if cid not in CROPS:
+                continue
+            qty = int(q["qty"])
+            freshness = str(q.get("freshness") or "fresh")
+            f_badge = f"{_FRESHNESS_ICONS[freshness]}" if freshness != "fresh" else ""
+            dur_txt = format_duration(int(q["duration_seconds"]))
+            q_lines.append(
+                f"• {f_badge}{CROPS[cid].emoji} {CROPS[cid].name} `×{qty}` "
+                f"· `{int(q['unit_price']):,}G` *(소요 {dur_txt})*"
+            )
+        if len(q_list) > 4:
+            q_lines.append(f"*… 외 {len(q_list) - 4}묶음 대기 중*")
+        embed.add_field(
+            name=f"⏳ 경매 대기열 ({len(q_list)}묶음 · 총 {total_q_qty:,}개)",
+            value="\n".join(q_lines)[:1020],
+            inline=False,
+        )
+
+    _add_feedback_field(embed, note, title="💬 실행 결과")
+    embed.set_footer(text="자동판매: 묶음 분할·감가골드×1초 · 즉시정산: 60초=1칩")
+    return embed
+
+
+def _build_crop_lock_embed(user_name: str, locked_crops: list[str]) -> discord.Embed:
+    valid_locked = [cid for cid in locked_crops if cid in CROPS]
+    lock_txt = (
+        " · ".join(f"{CROPS[c].emoji} {CROPS[c].name}" for c in valid_locked)
+        if valid_locked
+        else "현재 잠금된 작물이 없습니다."
+    )
+    embed = discord.Embed(title=f"🔒 {user_name}님의 작물 판매잠금", color=discord.Color.gold())
+    embed.description = (
+        "아래 드롭다운에서 **창고 전량 자동판매에서 제외할 작물**을 선택하세요.\n"
+        "*(0개 선택 시 전체 잠금 해제)*"
+    )
+    embed.add_field(name="현재 잠금 중", value=lock_txt, inline=False)
+    return embed
+
+
+def _build_farm_shop_guide_embed() -> discord.Embed:
+    embed = discord.Embed(title="ℹ️ 농사상점 · 경매장 상세 안내", color=discord.Color.blurple())
+    manual_desc = [
+        f"• **{u.name}**\n  └ {u.summary}"
+        for u in FARM_UPGRADES.values()
+        if u.tree == "manual"
+    ]
+    auto_desc = [
+        f"• **{u.name}**\n  └ {u.summary}"
+        for u in FARM_UPGRADES.values()
+        if u.tree != "manual"
+    ]
+    embed.add_field(name="✋ 수동 효율 트리", value="\n".join(manual_desc)[:1020], inline=False)
+    embed.add_field(name="🤖 자동화 · 유통 트리", value="\n".join(auto_desc)[:1020], inline=False)
+    embed.add_field(
+        name="🏛️ 경매 · 자동판매 · 비료 규칙",
+        value=(
+            "• **밭 확장 상한:** 기본 100칸 + 플레이어 레벨\n"
+            "• **신선도 기준가:** ✨신선 100% / 🥀시듦 75% / 🦠망함 50% *(망한 작물은 요리 불가)*\n"
+            "• **경매장 출품:** 24시간 등록, 유찰 시 강인함 보호율(50~100%) 정산\n"
+            "• **전량 자동판매:** 잠금 제외 작물을 묶음 단위로 대기열 등록 → 빈 슬롯에 자동 출품 "
+            "(기준가로 유저 구매 가능, 미판매 시 감가 정산 골드×1초 · 최대 24시간 후 정산)\n"
+            "• **출품 즉시정산:** 남은 시간 60초당 1칩으로 유찰 보호가 즉시 수령\n"
+            f"• **비료 제작:** 🦠망한 작물 동일 {FERTILIZER_CROP_COST}개 → 만능 비료 1개"
+        ),
+        inline=False,
+    )
     return embed
 
 
@@ -1138,9 +1330,13 @@ class AuctionListModal(discord.ui.Modal):
                 return msg
 
         msg = await asyncio.to_thread(_list)
-        profile, inv, listings, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
-        embed = _build_farm_shop_embed(interaction.user.display_name, profile, listings, msg)
-        await interaction.response.edit_message(embed=embed, view=FarmShopView(self.user_id, profile, inv))
+        profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        embed = _build_farm_shop_embed(
+            interaction.user.display_name, profile, listings, queue, msg, player_level=player_level
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=FarmShopView(self.user_id, profile, inv, queue, player_level=player_level)
+        )
 
 
 class AuctionCropSelect(discord.ui.Select):
@@ -1150,18 +1346,21 @@ class AuctionCropSelect(discord.ui.Select):
         self.lot_map = {
             str(lot["lot_id"]): lot for lot in crops_inv if str(lot["crop_id"]) in CROPS
         }
+        fresh_labels = {"fresh": "신선", "wilted": "시듦", "ruined": "망함"}
         options: list[discord.SelectOption] = []
         for lid, lot in list(self.lot_map.items())[:25]:
             cid = str(lot["crop_id"])
             qty = int(lot["qty"])
-            f_str = "신선" if lot["freshness"] == "fresh" else "시듦"
+            freshness = str(lot["freshness"] or "fresh")
+            f_str = fresh_labels.get(freshness, "신선")
             d_short = str(lot["harvest_date"])[5:]
+            ref_price = calc_crop_listing_unit_price(cid, freshness)
             options.append(
                 discord.SelectOption(
                     label=f"{CROPS[cid].name}×{qty} ({f_str}·맛{lot['taste']}·강{lot['hardy']})",
                     value=lid,
                     emoji=CROPS[cid].emoji,
-                    description=f"수확 {d_short} · 최대 {min(qty, bundle_cap)}개 묶음 · 기준가 {CROPS[cid].base_price}G",
+                    description=f"수확 {d_short} · 최대 {min(qty, bundle_cap)}개 묶음 · 기준가 {ref_price}G",
                 )
             )
         if not options:
@@ -1178,30 +1377,33 @@ class AuctionCropSelect(discord.ui.Select):
             return
         lot = self.lot_map[lid]
         cid = str(lot["crop_id"])
+        freshness = str(lot["freshness"] or "fresh")
         max_q = min(int(lot["qty"]), self.bundle_cap)
-        modal = AuctionListModal(self.user_id, cid, max_q, CROPS[cid].base_price, lot_id=int(lid))
+        ref_price = calc_crop_listing_unit_price(cid, freshness)
+        modal = AuctionListModal(self.user_id, cid, max_q, ref_price, lot_id=int(lid))
         await interaction.response.send_modal(modal)
 
 
 class FarmShopUpgradeSelect(discord.ui.Select):
-    def __init__(self, user_id: int, profile: dict[str, Any]) -> None:
+    def __init__(self, user_id: int, profile: dict[str, Any], *, player_level: int = 0) -> None:
         self.user_id = user_id
         options: list[discord.SelectOption] = []
 
         plots_n = int(profile["plots_unlocked"])
-        if plots_n < MAX_PLOTS:
+        max_plots = max_plots_for_level(player_level)
+        if plots_n < max_plots:
             cost = land_expand_cost(plots_n)
             options.append(
                 discord.SelectOption(
                     label=f"밭 확장 ({plots_n + 1}칸 해금)",
                     value="land_expand",
                     emoji="🟫",
-                    description=f"비용: {cost:,}G",
+                    description=f"비용: {cost:,}G (최대 {max_plots}칸)",
                 )
             )
 
         for uid_key, udef in FARM_UPGRADES.items():
-            lv = int(profile["upgrades"].get(uid_key, 0))
+            lv = udef.effective_level(int(profile["upgrades"].get(uid_key, 0)))
             if lv >= udef.max_level:
                 continue
             cost = udef.cost_for_next(lv)
@@ -1228,15 +1430,17 @@ class FarmShopUpgradeSelect(discord.ui.Select):
             return
 
         def _buy() -> str:
+            player_level = _get_player_level_sync(self.user_id)
+            max_plots = max_plots_for_level(player_level)
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 profile = farm_db.ensure_profile(conn, str(self.user_id))
                 gold = int(profile["gold"])
                 if choice == "land_expand":
                     cur = int(profile["plots_unlocked"])
-                    if cur >= MAX_PLOTS:
+                    if cur >= max_plots:
                         conn.commit()
-                        return "이미 최대 밭 크기(100칸)입니다."
+                        return f"이미 현재 최대 밭 크기({max_plots}칸)입니다. (레벨업 시 상한 증가)"
                     cost = land_expand_cost(cur)
                     if gold < cost:
                         conn.commit()
@@ -1256,7 +1460,7 @@ class FarmShopUpgradeSelect(discord.ui.Select):
                 upg_id = choice.split(":", 1)[1]
                 udef = FARM_UPGRADES[upg_id]
                 upgrades = dict(profile["upgrades"])
-                lv = int(upgrades.get(upg_id, 0))
+                lv = udef.effective_level(int(upgrades.get(upg_id, 0)))
                 if lv >= udef.max_level:
                     conn.commit()
                     return "이미 최대 레벨입니다."
@@ -1269,13 +1473,21 @@ class FarmShopUpgradeSelect(discord.ui.Select):
                     "UPDATE farm_profile SET gold = gold - ?, upgrades_json = ? WHERE user_id = ?",
                     (cost, json.dumps(upgrades), str(self.user_id)),
                 )
+                promoted = 0
+                if upg_id == "auction_slots":
+                    promoted = farm_db.promote_auction_queue(conn, str(self.user_id))
                 conn.commit()
-                return f"✅ **{udef.name} Lv.{lv + 1}** 구매 완료! (-{cost:,}G)"
+                promo_txt = f" · 대기열 {promoted}건 자동 출품" if promoted > 0 else ""
+                return f"✅ **{udef.name} Lv.{lv + 1}** 구매 완료! (-{cost:,}G{promo_txt})"
 
         msg = await asyncio.to_thread(_buy)
-        profile, inv, listings, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
-        embed = _build_farm_shop_embed(interaction.user.display_name, profile, listings, msg)
-        await interaction.response.edit_message(embed=embed, view=FarmShopView(self.user_id, profile, inv))
+        profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        embed = _build_farm_shop_embed(
+            interaction.user.display_name, profile, listings, queue, msg, player_level=player_level
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=FarmShopView(self.user_id, profile, inv, queue, player_level=player_level)
+        )
 
 
 class CropLockSelect(discord.ui.Select):
@@ -1287,7 +1499,7 @@ class CropLockSelect(discord.ui.Select):
                 label=CROPS[cid].name,
                 value=cid,
                 emoji=CROPS[cid].emoji,
-                description="🔒 현재 판매 잠금 중" if cid in locked_set else "즉시 전량판매 대상",
+                description="🔒 현재 판매 잠금 중" if cid in locked_set else "전량 자동판매 대상",
                 default=(cid in locked_set),
             )
             for cid in CROP_ORDER[:25]
@@ -1314,12 +1526,16 @@ class CropLockSelect(discord.ui.Select):
                 if not saved:
                     return "🔓 모든 작물의 판매 잠금을 해제했습니다."
                 names = ", ".join(f"{CROPS[c].emoji}{CROPS[c].name}" for c in saved)
-                return f"🔒 판매 잠금 저장 완료 (즉시 전량판매 제외): {names}"
+                return f"🔒 판매 잠금 저장 완료 (전량 자동판매 제외): {names}"
 
         msg = await asyncio.to_thread(_save_locks)
-        profile, inv, listings, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
-        embed = _build_farm_shop_embed(interaction.user.display_name, profile, listings, msg)
-        await interaction.response.edit_message(embed=embed, view=FarmShopView(self.user_id, profile, inv))
+        profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        embed = _build_farm_shop_embed(
+            interaction.user.display_name, profile, listings, queue, msg, player_level=player_level
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=FarmShopView(self.user_id, profile, inv, queue, player_level=player_level)
+        )
 
 
 class CropLockView(discord.ui.View):
@@ -1333,55 +1549,73 @@ class CropLockView(discord.ui.View):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인만 이용할 수 있습니다.", ephemeral=True)
             return
-        profile, inv, listings, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
-        embed = _build_farm_shop_embed(interaction.user.display_name, profile, listings)
-        await interaction.response.edit_message(embed=embed, view=FarmShopView(self.user_id, profile, inv))
+        profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        embed = _build_farm_shop_embed(
+            interaction.user.display_name, profile, listings, queue, player_level=player_level
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=FarmShopView(self.user_id, profile, inv, queue, player_level=player_level)
+        )
 
 
 class FarmShopView(discord.ui.View):
-    def __init__(self, user_id: int, profile: dict[str, Any], crops_inv: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        user_id: int,
+        profile: dict[str, Any],
+        crops_inv: list[dict[str, Any]],
+        queue: list[dict[str, Any]] | None = None,
+        *,
+        player_level: int = 0,
+    ) -> None:
         super().__init__(timeout=AUTO_DELETE_SECONDS)
         self.user_id = user_id
         bundle_cap = auction_bundle_capacity(int(profile["upgrades"].get("bundle_size", 0)))
-        self.add_item(FarmShopUpgradeSelect(user_id, profile))
+        self.add_item(FarmShopUpgradeSelect(user_id, profile, player_level=player_level))
         self.add_item(AuctionCropSelect(user_id, crops_inv, bundle_cap))
+        self.cancel_queue_btn.disabled = not bool(queue)
 
-    @discord.ui.button(label="💵 창고 전량 즉시판매", style=discord.ButtonStyle.primary, row=2)
-    async def instant_sell_warehouse_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+
+    @discord.ui.button(label="📦 전량 자동판매", style=discord.ButtonStyle.primary, row=2)
+    async def auto_sell_warehouse_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인만 이용할 수 있습니다.", ephemeral=True)
             return
 
-        def _sell_all() -> str:
+        def _enqueue_all() -> str:
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                _, _, msg = farm_db.sell_all_crops_instant(conn, str(self.user_id))
+                _, _, _, msg = farm_db.enqueue_warehouse_auto_sale(conn, str(self.user_id))
                 conn.commit()
                 return msg
 
-        msg = await asyncio.to_thread(_sell_all)
-        profile, inv, listings, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
-        embed = _build_farm_shop_embed(interaction.user.display_name, profile, listings, msg)
-        await interaction.response.edit_message(embed=embed, view=FarmShopView(self.user_id, profile, inv))
+        msg = await asyncio.to_thread(_enqueue_all)
+        profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        embed = _build_farm_shop_embed(
+            interaction.user.display_name, profile, listings, queue, msg, player_level=player_level
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=FarmShopView(self.user_id, profile, inv, queue, player_level=player_level)
+        )
 
     @discord.ui.button(label="🔒 작물 판매잠금", style=discord.ButtonStyle.secondary, row=2)
     async def lock_crops_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인만 이용할 수 있습니다.", ephemeral=True)
             return
-        profile, _, listings, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
-        embed = _build_farm_shop_embed(
-            interaction.user.display_name,
-            profile,
-            listings,
-            "🔒 아래 드롭다운에서 **창고 전량 즉시판매에서 제외할 작물**을 선택하세요.",
-        )
+        profile, _, _, _, _, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        locked_crops = list(profile.get("locked_crops", []))
+        embed = _build_crop_lock_embed(interaction.user.display_name, locked_crops)
         await interaction.response.edit_message(
             embed=embed,
-            view=CropLockView(self.user_id, list(profile.get("locked_crops", []))),
+            view=CropLockView(self.user_id, locked_crops),
         )
 
-    @discord.ui.button(label="⚡ 출품 즉시정산(60초=1칩)", style=discord.ButtonStyle.danger, row=2)
+    @discord.ui.button(label="⚡ 출품 즉시정산", style=discord.ButtonStyle.danger, row=2)
     async def instant_sell_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인만 이용할 수 있습니다.", ephemeral=True)
@@ -1433,11 +1667,15 @@ class FarmShopView(discord.ui.View):
         elif ok_s and cost > 0:
             msg += f" (-{cost:,}칩)"
 
-        profile, inv, listings, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
-        embed = _build_farm_shop_embed(interaction.user.display_name, profile, listings, msg)
-        await interaction.response.edit_message(embed=embed, view=FarmShopView(self.user_id, profile, inv))
+        profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        embed = _build_farm_shop_embed(
+            interaction.user.display_name, profile, listings, queue, msg, player_level=player_level
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=FarmShopView(self.user_id, profile, inv, queue, player_level=player_level)
+        )
 
-    @discord.ui.button(label="🧪 잉여 작물→비료(3개)", style=discord.ButtonStyle.success, row=2)
+    @discord.ui.button(label="🧪 비료 제작(3개)", style=discord.ButtonStyle.success, row=2)
     async def craft_fert_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("본인만 이용할 수 있습니다.", ephemeral=True)
@@ -1446,30 +1684,44 @@ class FarmShopView(discord.ui.View):
         def _craft() -> str:
             with farm_db.get_farm_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                totals = farm_db.get_crop_totals(conn, str(self.user_id))
-                eligible = [cid for cid, q in totals.items() if q >= FERTILIZER_CROP_COST and cid in CROPS]
-                if not eligible:
-                    conn.commit()
-                    return f"동일 작물 {FERTILIZER_CROP_COST}개 이상이 필요합니다."
-                # 시든 작물·낮은 맛·싼 작물 순으로 우선 분쇄
-                lots = farm_db.get_crop_lots(conn, str(self.user_id))
-                lots_worst = sorted(
-                    [x for x in lots if str(x["crop_id"]) in eligible],
-                    key=lambda x: (0 if x["freshness"] == "wilted" else 1, int(x["taste"]), str(x["harvest_date"])),
-                )
-                cid = str(lots_worst[0]["crop_id"])
-                farm_db.consume_crop_lots(conn, str(self.user_id), cid, FERTILIZER_CROP_COST, prefer="worst")
-                conn.execute(
-                    "UPDATE farm_profile SET fertilizer = fertilizer + 1 WHERE user_id = ?",
-                    (str(self.user_id),),
-                )
+                _, msg = farm_db.craft_fertilizer_from_ruined(conn, str(self.user_id))
                 conn.commit()
-                return f"🧪 저품질 {CROPS[cid].name} {FERTILIZER_CROP_COST}개를 갈아 **만능 비료 1개** 제작!"
+                return msg
 
         msg = await asyncio.to_thread(_craft)
-        profile, inv, listings, _ = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
-        embed = _build_farm_shop_embed(interaction.user.display_name, profile, listings, msg)
-        await interaction.response.edit_message(embed=embed, view=FarmShopView(self.user_id, profile, inv))
+        profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        embed = _build_farm_shop_embed(
+            interaction.user.display_name, profile, listings, queue, msg, player_level=player_level
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=FarmShopView(self.user_id, profile, inv, queue, player_level=player_level)
+        )
+
+    @discord.ui.button(label="ℹ️ 상세 설명", style=discord.ButtonStyle.secondary, row=2)
+    async def shop_guide_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
+        await interaction.response.send_message(embed=_build_farm_shop_guide_embed(), ephemeral=True)
+
+    @discord.ui.button(label="↩️ 대기열 취소", style=discord.ButtonStyle.secondary, row=3)
+    async def cancel_queue_btn(self, interaction: discord.Interaction, _btn: discord.ui.Button) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("본인만 이용할 수 있습니다.", ephemeral=True)
+            return
+
+        def _cancel() -> str:
+            with farm_db.get_farm_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                _, _, msg = farm_db.cancel_auction_queue(conn, str(self.user_id))
+                conn.commit()
+                return msg
+
+        msg = await asyncio.to_thread(_cancel)
+        profile, inv, listings, queue, _, player_level = await asyncio.to_thread(_load_shop_state_sync, self.user_id)
+        embed = _build_farm_shop_embed(
+            interaction.user.display_name, profile, listings, queue, msg, player_level=player_level
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=FarmShopView(self.user_id, profile, inv, queue, player_level=player_level)
+        )
 
 
 class FarmCog(commands.Cog):
@@ -1545,19 +1797,25 @@ class FarmCog(commands.Cog):
     async def _wait_ready(self) -> None:
         await self.bot.wait_until_ready()
 
-    @commands.command(name="농장")
+    @commands.command(name="농장", aliases=["농사"])
     async def farm_cmd(self, ctx: commands.Context) -> None:
-        profile, plots, inv, breeds, logs = await asyncio.to_thread(_load_farm_state_sync, ctx.author.id)
-        embed = _build_farm_embed(ctx.author.display_name, profile, plots, inv, breeds, logs)
+        profile, plots, inv, breeds, logs, player_level = await asyncio.to_thread(_load_farm_state_sync, ctx.author.id)
+        embed = _build_farm_embed(
+            ctx.author.display_name, profile, plots, inv, breeds, logs, player_level=player_level
+        )
         await ctx.send(embed=embed, view=FarmMainView(ctx.author.id), delete_after=AUTO_DELETE_SECONDS)
 
-    @commands.command(name="농사상점")
+    @commands.command(name="농사상점", aliases=["농장상점"])
     async def farm_shop_cmd(self, ctx: commands.Context) -> None:
-        profile, inv, listings, logs = await asyncio.to_thread(_load_shop_state_sync, ctx.author.id)
-        embed = _build_farm_shop_embed(ctx.author.display_name, profile, listings, "\n".join(logs))
+        profile, inv, listings, queue, logs, player_level = await asyncio.to_thread(
+            _load_shop_state_sync, ctx.author.id
+        )
+        embed = _build_farm_shop_embed(
+            ctx.author.display_name, profile, listings, queue, "\n".join(logs), player_level=player_level
+        )
         await ctx.send(
             embed=embed,
-            view=FarmShopView(ctx.author.id, profile, inv),
+            view=FarmShopView(ctx.author.id, profile, inv, queue, player_level=player_level),
             delete_after=AUTO_DELETE_SECONDS,
         )
 

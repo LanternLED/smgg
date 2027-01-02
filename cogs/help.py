@@ -90,10 +90,10 @@ HELP_CATEGORIES: tuple[HelpCategory, ...] = (
             CommandEntry(
                 usage="도움",
                 aliases=("도움말", "help"),
-                description="나에게만 보이는(Ephemeral) 도움말 열기",
+                description="카테고리별 명령어 도움말 열기",
             ),
         ),
-        note="매일 첫 활동 시 부스터가 자동 지급되며, 미니게임 칩 보상을 증폭시켜 줍니다.",
+        note="매일 첫 활동 시 일일 부스터와 추가 부스터 미니슬롯 티켓이 지급됩니다.",
     ),
     HelpCategory(
         key="casino",
@@ -168,28 +168,26 @@ HELP_CATEGORIES: tuple[HelpCategory, ...] = (
         key="farm_kitchen",
         label="농장 · 주방",
         emoji="🌾",
-        summary="농장 경작·품종개량, 농사상점·환전, 주방 요리·의뢰·조달",
+        summary="농장 경작·종자개량, 농사상점·자동판매, 주방 요리·의뢰·조달",
         color=0x2ECC71,
         entries=(
             CommandEntry(
                 usage="농장",
-                description="내 밭 현황 확인 및 심기·수확·날씨대책·비료·품종개량·칩 단축",
+                aliases=("농사",),
+                description="밭 현황 확인, 심기·수확·비료·종자 개량·칩 가속·알림·자동수확/비닐하우스 전환",
             ),
             CommandEntry(
                 usage="농사상점",
-                description="밭 확장, 수동 효율·자동화 업그레이드, 비료 제작, 작물 도매 판매",
-            ),
-            CommandEntry(
-                usage="환전 <칩>",
-                description="칩을 농장 골드로 일방향 환전 (10칩 → 1G)",
+                aliases=("농장상점",),
+                description="밭 확장(100+레벨), 업그레이드, 경매장 출품·전량 자동판매, 망한 작물 비료 제작",
             ),
             CommandEntry(
                 usage="주방",
-                description="시그니처 의뢰(레시피 추리), 보유 재료·요리 확인, 접두사 없는 요리 모드",
+                description="시그니처 의뢰(레시피 추리), 보유 재료·요리 도매, 접두사 없는 요리 모드",
             ),
             CommandEntry(
                 usage="요리상점",
-                description="조리도구 해금, 주방 업그레이드, 재료 조달 게시판 (유저 거래 / NPC 조달)",
+                description="조리도구 해금, 주방 업그레이드, 경매장 우선 구매 / NPC 조달",
             ),
         ),
         note="주방의 요리 모드에서는 접두사 없이 바로 `감자 솥 당근 솥`처럼 입력할 수 있습니다.",
@@ -268,11 +266,11 @@ def build_help_embed(
                 inline=False,
             )
         footer_text = (
-            "관리자 전용 명령어가 포함되어 있습니다 · 이 메시지는 나에게만 보입니다"
+            f"관리자 전용 명령어 포함\n{DICTIONARY_SOURCE_NOTICE}"
             if is_admin
-            else "이 메시지는 나에게만 보입니다 · 3분 후 선택 메뉴가 만료됩니다"
+            else DICTIONARY_SOURCE_NOTICE
         )
-        embed.set_footer(text=f"{footer_text}\n{DICTIONARY_SOURCE_NOTICE}")
+        embed.set_footer(text=footer_text)
         return embed
 
     category = _CATEGORY_MAP[category_key]
@@ -304,7 +302,6 @@ def build_help_embed(
     if category.note:
         embed.add_field(name="💡 참고", value=category.note, inline=False)
 
-    embed.set_footer(text="아래 드롭다운에서 다른 카테고리로 전환할 수 있습니다 · 이 메시지는 나에게만 보입니다")
     return embed
 
 
@@ -441,8 +438,7 @@ class HelpCog(commands.Cog):
         prefix = str(ctx.prefix or DEFAULT_PREFIX)
         view = HelpLauncherView(author_id=ctx.author.id, prefix=prefix)
         message = await ctx.send(
-            f"📖 {ctx.author.mention} 아래 버튼을 누르면 **나에게만 보이는 도움말**이 열립니다. "
-            f"({LAUNCHER_TIMEOUT_SECONDS}초 후 자동 삭제)",
+            f"📖 {ctx.author.mention} 아래 버튼으로 도움말을 열어주세요.",
             view=view,
         )
         view.message = message
